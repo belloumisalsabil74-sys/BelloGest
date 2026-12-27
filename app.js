@@ -1,0 +1,1241 @@
+/* BelloGes v0.1 — gestion commerciale hors ligne (PWA, JavaScript sans framework)
+ * Données : journal d'événements append-only, un fichier .jsonl par poste,
+ * dans un dossier choisi (local ou Google Drive) ou dans le stockage du navigateur.
+ * L'état de l'application = rejeu de tous les journaux fusionnés.
+ */
+'use strict';
+
+/* ======================= Utilitaires ======================= */
+const $ = (s, r = document) => r.querySelector(s);
+const $$ = (s, r = document) => [...r.querySelectorAll(s)];
+function h(tag, props, ...kids) {
+  const el = document.createElement(tag);
+  for (const [k, v] of Object.entries(props || {})) {
+    if (v == null || v === false) continue;
+    if (k.startsWith('on') && typeof v === 'function') el.addEventListener(k.slice(2).toLowerCase(), v);
+    else if (k === 'class') el.className = v;
+    else if (k === 'html') el.innerHTML = v;
+    else if (k === 'value' || k === 'checked' || k === 'disabled' || k === 'selected') el[k] = v;
+    else el.setAttribute(k, v === true ? '' : v);
+  }
+  for (const c of kids.flat(Infinity)) {
+    if (c == null || c === false) continue;
+    el.append(c.nodeType ? c : document.createTextNode(String(c)));
+  }
+  return el;
+}
+const r3 = n => Math.round((Number(n) || 0) * 1000 + Number.EPSILON) / 1000;
+const fmt = n => r3(n).toLocaleString('fr-FR', { minimumFractionDigits: 3, maximumFractionDigits: 3 });
+const num = v => { const x = parseFloat(String(v ?? '').replace(/\s/g, '').replace(',', '.')); return isNaN(x) ? 0 : x; };
+const uid = () => (crypto.randomUUID ? crypto.randomUUID() : Date.now().toString(36) + Math.random().toString(36).slice(2));
+const today = () => new Date().toISOString().slice(0, 10);
+const fdate = d => d ? d.slice(0, 10).split('-').reverse().join('/') : '';
+const fdt = d => d ? new Date(d).toLocaleString('fr-FR') : '';
+const esc = s => String(s ?? '').replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+async function sha256(txt) {
+  const b = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(txt));
+  return [...new Uint8Array(b)].map(x => x.toString(16).padStart(2, '0')).join('');
+}
+function toast(msg) { const t = h('div', { class: 'toast' }, msg); document.body.append(t); setTimeout(() => t.remove(), 2600); }
+function download(name, content, type = 'text/plain') {
+  const a = h('a', { href: URL.createObjectURL(new Blob([content], { type })), download: name });
+  document.body.append(a); a.click(); a.remove();
+}
+function csv(rows) { return '\ufeff' + rows.map(r => r.map(c => { const s = String(c ?? ''); return /[;"\n]/.test(s) ? '"' + s.replace(/"/g, '""') + '"' : s; }).join(';')).join('\n'); }
+
+/* Montant en lettres (français) */
+function nToWords(n) {
+  const u = ['zéro', 'un', 'deux', 'trois', 'quatre', 'cinq', 'six', 'sept', 'huit', 'neuf', 'dix', 'onze', 'douze', 'treize', 'quatorze', 'quinze', 'seize', 'dix-sept', 'dix-huit', 'dix-neuf'];
+  const t = ['', 'dix', 'vingt', 'trente', 'quarante', 'cinquante', 'soixante', 'soixante', 'quatre-vingt', 'quatre-vingt'];
+  const b100 = n => {
+    if (n < 20) return u[n];
+    const d = Math.floor(n / 10), r = n % 10;
+    if (d === 7 || d === 9) return t[d] + (d === 7 && r === 1 ? ' et ' : '-') + u[10 + r];
+    let s = t[d];
+    if (r === 1 && d !== 8) s += ' et un'; else if (r > 0) s += '-' + u[r]; else if (d === 8) s += 's';
+    return s;
+  };
+  const b1000 = (n, inv) => {
+    const c = Math.floor(n / 100), r = n % 100; let s = '';
+    if (c > 0) { s = c === 1 ? 'cent' : u[c] + ' cent'; if (r === 0 && c > 1 && !inv) s += 's'; }
+    if (r > 0) s += (s ? ' ' : '') + b100(r);
+    if (inv && s.endsWith('quatre-vingts')) s = s.slice(0, -1);
+    return s;
+  };
+  if (n === 0) return 'zéro';
+  const mil = Math.floor(n / 1e6), th = Math.floor((n % 1e6) / 1000), rest = n % 1000; let s = '';
+  if (mil) s += (mil === 1 ? 'un million' : b1000(mil) + ' millions') + ' ';
+  if (th) s += (th === 1 ? 'mille' : b1000(th, true) + ' mille') + ' ';
+  if (rest) s += b1000(rest);
+  return s.trim();
+}
+function amountWords(x) {
+  x = r3(x); let d = Math.floor(x + 1e-9), m = Math.round((x - d) * 1000);
+  if (m === 1000) { d++; m = 0; }
+  const s = nToWords(d) + ' dinar' + (d > 1 ? 's' : '') + (m ? ' et ' + nToWords(m) + ' millime' + (m > 1 ? 's' : '') : '');
+  return s.charAt(0).toUpperCase() + s.slice(1);
+}
+
+/* ======================= Traduction FR / AR ======================= */
+const AR = {
+  'Accueil': 'الرئيسية', 'Tableau de bord': 'لوحة القيادة', 'Ventes': 'المبيعات', 'Devis': 'عروض الأسعار', 'Factures': 'الفواتير',
+  'Règlements clients': 'تسديدات الحرفاء', 'Clients': 'الحرفاء', 'Stock': 'المخزون', 'Articles': 'المنتجات', 'Administration': 'الإدارة',
+  'Paramètres': 'الإعدادات', "Journal d'audit": 'سجل العمليات', 'Déconnexion': 'خروج', 'Rechercher': 'بحث', 'Aide': 'مساعدة',
+  'Nouveau client': 'حريف جديد', 'Nouvel article': 'منتج جديد', 'Nouvelle facture': 'فاتورة جديدة', 'Nouveau devis': 'عرض سعر جديد',
+  'Enregistrer': 'حفظ', 'Valider': 'مصادقة', 'Imprimer / PDF': 'طباعة / PDF', 'Retour': 'رجوع', 'Supprimer': 'حذف', 'Exporter CSV': 'تصدير CSV',
+  'Brouillon': 'مسودة', 'Validé': 'مصادق', 'Converti': 'محوّل', 'Payée': 'خالصة', 'Synchronisé': 'متزامن', 'Nom': 'الاسم', 'Ville': 'المدينة',
+  'Téléphone': 'الهاتف', 'Matricule fiscal': 'المعرف الجبائي', 'Solde': 'الرصيد', 'Désignation': 'التسمية', 'Référence': 'المرجع',
+  'Prix de vente HT': 'سعر البيع دون أداءات', 'Total TTC': 'المجموع باعتبار الأداءات', 'Total HT': 'المجموع دون أداءات', 'Date': 'التاريخ',
+  'Client': 'الحريف', 'Statut': 'الحالة', 'N°': 'رقم', 'Chiffre d\'affaires du mois (HT)': 'رقم معاملات الشهر', "Chiffre d'affaires de l'année (HT)": 'رقم معاملات السنة',
+  'Créances clients': 'ديون الحرفاء', 'Factures impayées': 'فواتير غير خالصة', 'Ventes HT par mois': 'المبيعات الشهرية', 'À traiter': 'للمعالجة',
+  'Aucun élément': 'لا توجد عناصر', 'lignes': 'أسطر', 'Raccourcis clavier': 'اختصارات لوحة المفاتيح',
+};
+Object.assign(AR, {
+  'Achats': 'المشتريات', 'Bons de livraison': 'وصولات التسليم', 'Avoirs': 'الفواتير التعديلية', 'Bons de commande': 'أذون الشراء', 'Réceptions': 'وصولات الاستلام',
+  'Factures fournisseurs': 'فواتير المزودين', 'Avoirs fournisseurs': 'فواتير تعديلية للمزودين', 'Règlements fournisseurs': 'تسديدات المزودين', 'Fournisseurs': 'المزودون',
+  'Fournisseur': 'المزود', 'Nouveau fournisseur': 'مزود جديد', 'Mouvements de stock': 'حركات المخزون', 'Facturé': 'مفوتر',
+});
+let LANG = localStorage.getItem('bg-lang') || 'fr';
+const t = s => (LANG === 'ar' && AR[s]) || s;
+function setLang(l) { LANG = l; localStorage.setItem('bg-lang', l); document.documentElement.lang = l; document.documentElement.dir = l === 'ar' ? 'rtl' : 'ltr'; render(); }
+
+/* ======================= Stockage ======================= */
+const reqP = r => new Promise((res, rej) => { r.onsuccess = () => res(r.result); r.onerror = () => rej(r.error); });
+const IDB = {
+  db: null,
+  async open() {
+    if (this.db) return this.db;
+    const r = indexedDB.open('belloges', 1);
+    r.onupgradeneeded = () => { r.result.createObjectStore('kv'); r.result.createObjectStore('events', { keyPath: 'id' }); };
+    return (this.db = await reqP(r));
+  },
+  async get(k) { return reqP((await this.open()).transaction('kv').objectStore('kv').get(k)); },
+  async set(k, v) { return reqP((await this.open()).transaction('kv', 'readwrite').objectStore('kv').put(v, k)); },
+  async del(k) { return reqP((await this.open()).transaction('kv', 'readwrite').objectStore('kv').delete(k)); },
+  async allEvents() { return reqP((await this.open()).transaction('events').objectStore('events').getAll()); },
+  async putEvents(evs) {
+    const tx = (await this.open()).transaction('events', 'readwrite'), s = tx.objectStore('events');
+    evs.forEach(e => s.put(e));
+    return new Promise((res, rej) => { tx.oncomplete = res; tx.onerror = () => rej(tx.error); });
+  },
+};
+
+let DEVICE = localStorage.getItem('bg-device');
+if (!DEVICE) { DEVICE = 'P' + uid().replace(/-/g, '').slice(0, 10); localStorage.setItem('bg-device', DEVICE); }
+const DEVICE_NAME = () => localStorage.getItem('bg-device-name') || 'Poste';
+
+class BrowserStore {
+  constructor() { this.kind = 'browser'; this.label = 'Stockage du navigateur (ce poste uniquement)'; }
+  async load() { return IDB.allEvents(); }
+  async append(evs) { await IDB.putEvents(evs); }
+  async changed() { return false; }
+}
+class FolderStore {
+  constructor(handle) { this.kind = 'folder'; this.h = handle; this.label = 'Dossier « ' + handle.name + ' »'; this.marks = {}; }
+  async permission(ask) {
+    const o = { mode: 'readwrite' };
+    if ((await this.h.queryPermission(o)) === 'granted') return true;
+    if (!ask) return false;
+    return (await this.h.requestPermission(o)) === 'granted';
+  }
+  async dir(path) { let d = this.h; for (const p of path.split('/').filter(Boolean)) d = await d.getDirectoryHandle(p, { create: true }); return d; }
+  async load() {
+    const d = await this.dir('BelloGes/journal'), out = [];
+    for await (const [name, fh] of d.entries()) {
+      if (fh.kind !== 'file' || !name.endsWith('.jsonl')) continue;
+      const f = await fh.getFile(); this.marks[name] = f.lastModified + ':' + f.size;
+      for (const line of (await f.text()).split('\n')) { if (line.trim()) try { out.push(JSON.parse(line)); } catch { /* ligne incomplète (synchro en cours) */ } }
+    }
+    return out;
+  }
+  async changed() {
+    const d = await this.dir('BelloGes/journal');
+    for await (const [name, fh] of d.entries()) {
+      if (fh.kind !== 'file' || !name.endsWith('.jsonl')) continue;
+      const f = await fh.getFile(); if (this.marks[name] !== f.lastModified + ':' + f.size) return true;
+    }
+    return false;
+  }
+  async append(evs) {
+    const d = await this.dir('BelloGes/journal'), name = DEVICE + '.jsonl';
+    const fh = await d.getFileHandle(name, { create: true }), f = await fh.getFile();
+    const w = await fh.createWritable({ keepExistingData: true });
+    await w.seek(f.size); await w.write(evs.map(e => JSON.stringify(e)).join('\n') + '\n'); await w.close();
+    const f2 = await fh.getFile(); this.marks[name] = f2.lastModified + ':' + f2.size;
+    try { // fiche du poste (nom lisible dans les autres postes)
+      const dd = await this.dir('BelloGes/devices'), dh = await dd.getFileHandle(DEVICE + '.json', { create: true }), dw = await dh.createWritable();
+      await dw.write(JSON.stringify({ id: DEVICE, name: DEVICE_NAME(), lastSeen: new Date().toISOString() })); await dw.close();
+    } catch { }
+  }
+}
+const FS_OK = 'showDirectoryPicker' in window;
+
+/* ======================= Moteur d'événements ======================= */
+// Types de documents : côté vente ou achat, effet sur le stock (+1 entrée, -1 sortie), sur le solde du tiers, conversions possibles.
+const KINDS = {
+  devis: { label: 'Devis', plural: 'Devis', side: 'vente', prefix: 'DEV', stock: 0, conv: ['bl', 'facture'] },
+  bl: { label: 'Bon de livraison', plural: 'Bons de livraison', side: 'vente', prefix: 'BL', stock: -1, conv: ['facture'] },
+  facture: { label: 'Facture', plural: 'Factures', side: 'vente', prefix: 'FAC', stock: -1, conv: ['avoir'], balance: 1, timbre: true, pay: true },
+  avoir: { label: 'Avoir', plural: 'Avoirs', side: 'vente', prefix: 'AV', stock: 1, retour: true, balance: -1 },
+  cmdf: { label: 'Bon de commande', plural: 'Bons de commande', side: 'achat', prefix: 'BCF', stock: 0, conv: ['recep', 'factf'] },
+  recep: { label: 'Bon de réception', plural: 'Réceptions', side: 'achat', prefix: 'BR', stock: 1, conv: ['factf'] },
+  factf: { label: 'Facture fournisseur', plural: 'Factures fournisseurs', side: 'achat', prefix: 'FF', stock: 1, conv: ['avoirf'], balance: 1, timbre: true, pay: true },
+  avoirf: { label: 'Avoir fournisseur', plural: 'Avoirs fournisseurs', side: 'achat', prefix: 'AVF', stock: -1, retour: true, balance: -1 },
+};
+const KIND = Object.fromEntries(Object.entries(KINDS).map(([k, v]) => [k, v.label]));
+const PARTY = {
+  vente: { key: 'clientId', coll: 'clients', label: 'Client', type: 'client' },
+  achat: { key: 'supplierId', coll: 'suppliers', label: 'Fournisseur', type: 'fournisseur' },
+};
+const partyOf = d => d.clientId || d.supplierId || '';
+const partyName = d => (App.S[PARTY[KINDS[d.kind].side].coll][partyOf(d)] || {}).name || '';
+
+// Taux usuels en Tunisie (à vérifier avec le comptable à chaque loi de finances)
+const DEFAULT_RETENUES = [
+  { label: 'Marchés et achats ≥ 1 000 DT TTC, cas général', rate: 1.5, min: 1000 },
+  { label: 'Achats ≥ 1 000 DT, fournisseur soumis à l\'IS au taux de 20 %', rate: 1, min: 1000 },
+  { label: 'Achats ≥ 1 000 DT, entreprise au régime de 10 %', rate: 0.5, min: 1000 },
+  { label: 'Honoraires, commissions, courtages (forfaitaire)', rate: 10, min: 0 },
+  { label: 'Honoraires BNC au réel / sociétés', rate: 3, min: 0 },
+  { label: 'Loyers', rate: 10, min: 0 },
+];
+const DEFAULT_SETTINGS = {
+  tvaRates: [19, 13, 7, 0], timbre: 1, fodecRate: 1, fodecDefault: false, blockNegativeStock: false,
+  prefixes: Object.fromEntries(Object.entries(KINDS).map(([k, v]) => [k, v.prefix])), footer: '', notes: '', retenues: DEFAULT_RETENUES,
+};
+const App = { store: null, events: [], ids: new Set(), seq: 0, S: null, user: null, dirty: false, onSave: null, onValidate: null, onPrint: null };
+
+function sortEv(a, b) { return a.t < b.t ? -1 : a.t > b.t ? 1 : a.d < b.d ? -1 : a.d > b.d ? 1 : a.s - b.s; }
+function ingest(evs) {
+  let n = 0;
+  for (const e of evs) {
+    if (!e || !e.id || App.ids.has(e.id)) continue;
+    App.ids.add(e.id); App.events.push(e); n++;
+    if (e.d === DEVICE && e.s > App.seq) App.seq = e.s;
+  }
+  if (n || !App.S) { App.events.sort(sortEv); App.S = replay(App.events); }
+  return n;
+}
+async function emit(type, p) {
+  const e = { id: DEVICE + ':' + (App.seq + 1), d: DEVICE, s: App.seq + 1, t: new Date().toISOString(), u: App.user?.id || null, type, p };
+  await App.store.append([e]);
+  ingest([e]);
+  return e;
+}
+function emptyState() { return { company: null, settings: structuredClone(DEFAULT_SETTINGS), users: {}, clients: {}, suppliers: {}, articles: {}, docs: {}, payments: {}, conflicts: [], moves: [] }; }
+
+function apply(S, e) {
+  const p = e.p || {};
+  switch (e.type) {
+    case 'company.set': S.company = { ...(S.company || {}), ...p }; break;
+    case 'settings.set': S.settings = { ...S.settings, ...p, prefixes: { ...S.settings.prefixes, ...(p.prefixes || {}) } }; break;
+    case 'user.upsert': S.users[p.id] = { ...(S.users[p.id] || {}), ...p }; break;
+    case 'client.upsert': S.clients[p.id] = { ...(S.clients[p.id] || {}), ...p, updatedAt: e.t }; break;
+    case 'client.delete': delete S.clients[p.id]; break;
+    case 'supplier.upsert': S.suppliers[p.id] = { ...(S.suppliers[p.id] || {}), ...p, updatedAt: e.t }; break;
+    case 'supplier.delete': delete S.suppliers[p.id]; break;
+    case 'article.upsert': S.articles[p.id] = { ...(S.articles[p.id] || {}), ...p, updatedAt: e.t }; break;
+    case 'article.delete': delete S.articles[p.id]; break;
+    case 'doc.save': {
+      const old = S.docs[p.id];
+      if (old && old.status !== 'draft') break; // un document validé ne se modifie plus
+      S.docs[p.id] = { ...(old || {}), ...p, status: 'draft', createdAt: old?.createdAt || e.t, updatedAt: e.t };
+      break;
+    }
+    case 'doc.validate': {
+      const d = S.docs[p.id];
+      if (!d || d.status !== 'draft') break;
+      Object.assign(d, { status: 'validated', number: p.number, frozen: p.totals, validatedAt: e.t });
+      break;
+    }
+    case 'doc.convert': { const d = S.docs[p.id]; if (d && d.status !== 'draft') { d.status = 'converted'; d.convertedTo = p.to; } break; }
+    case 'doc.delete': { const d = S.docs[p.id]; if (d && d.status === 'draft') delete S.docs[p.id]; break; }
+    case 'payment.add': S.payments[p.id] = { ...p, createdAt: e.t }; break;
+    case 'payment.delete': delete S.payments[p.id]; break;
+  }
+}
+function replay(evs) {
+  const S = emptyState();
+  for (const e of evs) { try { apply(S, e); } catch (err) { console.warn('événement ignoré', e, err); } }
+  for (const a of Object.values(S.articles)) a.stock = num(a.stockInitial);
+  for (const c of [...Object.values(S.clients), ...Object.values(S.suppliers)]) { c.solde = num(c.soldeInitial); c.ca = 0; }
+  const seen = {};
+  const docs = Object.values(S.docs).filter(d => KINDS[d.kind]).sort((a, b) => (a.date || '').localeCompare(b.date || '') || (a.validatedAt || '').localeCompare(b.validatedAt || ''));
+  for (const d of docs) {
+    const K = KINDS[d.kind];
+    d.totals = d.frozen || computeTotals(d, S.settings); d.paid = 0;
+    if (d.status === 'draft') continue;
+    const party = S[PARTY[K.side].coll][partyOf(d)];
+    if (K.balance && party) { party.solde += K.balance * d.totals.ttc; party.ca += K.balance * d.totals.htNet; }
+    if (K.stock && !d.noStock && (!K.retour || d.retour)) {
+      for (const l of d.lines || []) {
+        const a = S.articles[l.articleId];
+        if (a && a.stocked) { const q = K.stock * num(l.qty); a.stock = r3(a.stock + q); S.moves.push({ date: d.date, docId: d.id, articleId: a.id, qty: q }); }
+      }
+    }
+    if (d.number) { const k = d.kind + ':' + d.number; if (seen[k]) S.conflicts.push(d.number); seen[k] = 1; }
+  }
+  // un avoir lié à une facture diminue son reste à payer
+  for (const d of docs) {
+    if (KINDS[d.kind].balance === -1 && d.status !== 'draft' && d.fromDoc && S.docs[d.fromDoc]) S.docs[d.fromDoc].paid = r3(S.docs[d.fromDoc].paid + d.totals.ttc);
+  }
+  for (const p of Object.values(S.payments)) {
+    const side = p.party === 'fournisseur' ? 'achat' : 'vente';
+    const party = S[PARTY[side].coll][p.partyId || p.clientId], tot = num(p.amount) + num(p.retenue);
+    if (party) party.solde = r3(party.solde - tot);
+    const d = S.docs[p.docId]; if (d) d.paid = r3(d.paid + tot);
+  }
+  return S;
+}
+
+/* ======================= Calculs ======================= */
+const lineHT = l => r3(num(l.qty) * num(l.pu) * (1 - num(l.remise) / 100));
+function computeTotals(d, st) {
+  const g = 1 - num(d.remiseGlobale) / 100;
+  let brut = 0, htNet = 0, fodec = 0; const tva = {};
+  for (const l of d.lines || []) {
+    const lh = lineHT(l); brut += lh;
+    const net = r3(lh * g); htNet += net;
+    const lf = l.fodec ? r3(net * num(st.fodecRate) / 100) : 0; fodec += lf;
+    const rate = d.exonere ? 0 : num(l.tva);
+    tva[rate] = tva[rate] || { base: 0, montant: 0 }; tva[rate].base += net + lf;
+  }
+  let tvaTotal = 0;
+  for (const r in tva) { tva[r].base = r3(tva[r].base); tva[r].montant = r3(tva[r].base * num(r) / 100); tvaTotal += tva[r].montant; }
+  const timbre = KINDS[d.kind]?.timbre ? num(d.timbre ?? st.timbre) : 0;
+  const ttc = r3(htNet + fodec + tvaTotal + timbre);
+  return { brut: r3(brut), remise: r3(brut - htNet), htNet: r3(htNet), fodec: r3(fodec), tva, tvaTotal: r3(tvaTotal), timbre: r3(timbre), ttc };
+}
+function nextNumber(kind, date) {
+  const prefix = (App.S.settings.prefixes || {})[kind] || KINDS[kind].prefix;
+  const y = (date || today()).slice(0, 4), base = `${prefix}-${y}-`;
+  let max = 0;
+  for (const d of Object.values(App.S.docs)) if (d.kind === kind && d.number && d.number.startsWith(base)) max = Math.max(max, parseInt(d.number.slice(base.length)) || 0);
+  return base + String(max + 1).padStart(4, '0');
+}
+function docStatus(d) {
+  const K = KINDS[d.kind];
+  if (d.status === 'draft') return ['draft', t('Brouillon')];
+  if (d.status === 'converted') return ['converted', d.kind === 'bl' || d.kind === 'recep' ? t('Facturé') : d.kind === 'cmdf' ? 'Traité' : t('Converti')];
+  if (K.pay) {
+    if (d.paid >= d.totals.ttc - 0.0005) return ['paid', t('Payée')];
+    if (d.paid > 0) return ['validated', 'Partiellement payée'];
+  }
+  return ['validated', t('Validé')];
+}
+
+/* ======================= Démarrage ======================= */
+async function boot() {
+  document.documentElement.lang = LANG; document.documentElement.dir = LANG === 'ar' ? 'rtl' : 'ltr';
+  const saved = await IDB.get('store');
+  if (!saved) return screenStore();
+  if (saved.kind === 'folder') {
+    const fs = new FolderStore(saved.handle);
+    if (!(await fs.permission(false))) return screenReopen(fs);
+    return openStore(fs);
+  }
+  return openStore(new BrowserStore());
+}
+async function openStore(store) {
+  App.store = store; App.events = []; App.ids = new Set(); App.S = null; App.seq = 0;
+  ingest(await store.load());
+  const uid_ = sessionStorage.getItem('bg-user');
+  App.user = uid_ && App.S.users[uid_] ? App.S.users[uid_] : null;
+  if (!location.hash) location.hash = '#/dashboard';
+  render();
+  clearInterval(App.timer);
+  App.timer = setInterval(syncTick, 4000);
+}
+async function syncTick() {
+  try {
+    if (!App.store || !(await App.store.changed())) return;
+    const n = ingest(await App.store.load());
+    if (n && !App.dirty && !$('.modal-bg')) render(); else if (n) toast('Nouvelles données d\'un autre poste reçues.');
+  } catch (e) { console.warn(e); }
+}
+
+/* ======================= Écrans de démarrage ======================= */
+function mount(el) { const app = $('#app'); app.replaceChildren(el); }
+function screenStore() {
+  const pickFolder = async () => {
+    try {
+      const handle = await window.showDirectoryPicker({ id: 'belloges', mode: 'readwrite' });
+      await IDB.set('store', { kind: 'folder', handle });
+      openStore(new FolderStore(handle));
+    } catch (e) { if (e.name !== 'AbortError') alert('Impossible d\'ouvrir ce dossier : ' + e.message); }
+  };
+  const useBrowser = async () => { await IDB.set('store', { kind: 'browser' }); openStore(new BrowserStore()); };
+  mount(h('div', { class: 'center' }, h('div', { class: 'box' },
+    brandEl(true),
+    h('h1', {}, 'Où ranger vos données ?'),
+    h('p', { class: 'muted' }, 'Vos données restent chez vous : rien ne passe par un serveur.'),
+    h('div', { class: 'choice' },
+      h('div', { class: 'card', onclick: FS_OK ? pickFolder : null, style: FS_OK ? '' : 'opacity:.5;cursor:not-allowed' },
+        h('b', {}, 'Un dossier (recommandé)'),
+        h('p', { class: 'muted' }, 'Sur votre PC, ou un dossier Google Drive pour partager entre plusieurs postes.'),
+        !FS_OK && h('p', { class: 'muted' }, 'Nécessite Chrome ou Edge sur ordinateur.')),
+      h('div', { class: 'card', onclick: useBrowser },
+        h('b', {}, 'Ce navigateur'),
+        h('p', { class: 'muted' }, 'Le plus simple pour essayer. Données sur ce poste uniquement (pensez aux sauvegardes).'))),
+  )));
+}
+function screenReopen(fs) {
+  mount(h('div', { class: 'center' }, h('div', { class: 'box' }, brandEl(true),
+    h('h1', {}, 'Rouvrir vos données'),
+    h('p', { class: 'muted' }, 'Le navigateur demande votre accord pour accéder au dossier « ' + fs.h.name + ' ». Vos données ne sont pas perdues.'),
+    h('div', { style: 'display:flex;gap:10px;margin-top:16px' },
+      h('button', { class: 'btn pri', onclick: async () => { if (await fs.permission(true)) openStore(fs); } }, 'Autoriser l\'accès'),
+      h('button', { class: 'btn', onclick: async () => { await IDB.del('store'); screenStore(); } }, 'Choisir un autre emplacement')))));
+}
+function brandEl(big) { return h('div', { class: 'brand', style: big ? 'color:var(--ink);padding-left:0' : '' }, h('img', { src: 'icon.svg', alt: '' }), 'BelloGes'); }
+
+function screenSetup() {
+  const f = buildForm([
+    { k: 'name', label: 'Raison sociale *', w: 2 }, { k: 'mf', label: 'Matricule fiscal' }, { k: 'rc', label: 'Registre de commerce' },
+    { k: 'address', label: 'Adresse', w: 2 }, { k: 'city', label: 'Ville' }, { k: 'zip', label: 'Code postal' },
+    { k: 'phone', label: 'Téléphone' }, { k: 'email', label: 'E-mail' }, { k: 'rib', label: 'RIB', w: 2 },
+    { k: 'fodec', label: 'Ma société facture le FODEC (fabricant) : l\'activer par défaut sur les articles', type: 'checkbox' },
+  ], {});
+  const a = buildForm([{ k: 'uname', label: 'Nom de l\'administrateur *' }, { k: 'pin', label: 'Code PIN (4 à 8 chiffres) *', type: 'password' }, { k: 'device', label: 'Nom de ce poste', ph: 'Bureau' }], {});
+  const go = async () => {
+    const c = f.values(), u = a.values();
+    if (!c.name.trim()) return alert('La raison sociale est obligatoire.');
+    if (!u.uname.trim() || !/^\d{4,8}$/.test(u.pin)) return alert('Indiquez le nom et un code PIN de 4 à 8 chiffres.');
+    if (u.device) localStorage.setItem('bg-device-name', u.device);
+    const { fodec, ...company } = c;
+    await emit('company.set', { ...company, country: 'TN' });
+    await emit('settings.set', { fodecDefault: !!fodec });
+    const salt = uid(), id = uid();
+    await emit('user.upsert', { id, name: u.uname.trim(), role: 'admin', salt, pinHash: await sha256(salt + u.pin), active: true });
+    App.user = App.S.users[id]; sessionStorage.setItem('bg-user', id);
+    location.hash = '#/dashboard'; render();
+  };
+  mount(h('div', { class: 'center' }, h('div', { class: 'box', style: 'width:min(960px,100%)' }, brandEl(true),
+    h('span', { class: 'pill' }, '🇹🇳 Tunisie'),
+    h('h1', { style: 'margin:14px 0' }, 'Votre société'), f.el,
+    h('h3', { style: 'margin:22px 0 10px' }, 'Administrateur'), a.el,
+    h('button', { class: 'btn pri', style: 'margin-top:18px', onclick: go }, 'Créer la société'))));
+}
+function screenLogin() {
+  const users = Object.values(App.S.users).filter(u => u.active !== false);
+  const sel = h('select', { class: 'inp' }, users.map(u => h('option', { value: u.id }, u.name)));
+  const pin = h('input', { class: 'inp', type: 'password', inputmode: 'numeric', placeholder: 'Code PIN' });
+  const go = async () => {
+    const u = App.S.users[sel.value];
+    if (u && (await sha256(u.salt + pin.value)) === u.pinHash) { App.user = u; sessionStorage.setItem('bg-user', u.id); render(); }
+    else { pin.value = ''; toast('Code PIN incorrect'); pin.focus(); }
+  };
+  pin.addEventListener('keydown', e => { if (e.key === 'Enter') go(); });
+  mount(h('div', { class: 'center' }, h('div', { class: 'box', style: 'width:min(380px,100%)' }, brandEl(true),
+    h('h1', {}, App.S.company?.name || ''), h('p', { class: 'muted' }, 'Connexion'),
+    h('div', { style: 'display:grid;gap:10px' }, sel, pin, h('button', { class: 'btn pri', onclick: go }, 'Se connecter')))));
+  setTimeout(() => pin.focus(), 50);
+}
+
+/* ======================= Mise en page ======================= */
+const NAV = [
+  ['Accueil', [['#/dashboard', 'Tableau de bord']]],
+  ['Ventes', [['#/docs/devis', 'Devis'], ['#/docs/bl', 'Bons de livraison'], ['#/docs/facture', 'Factures'], ['#/docs/avoir', 'Avoirs'], ['#/reglements/client', 'Règlements clients'], ['#/clients', 'Clients']]],
+  ['Achats', [['#/docs/cmdf', 'Bons de commande'], ['#/docs/recep', 'Réceptions'], ['#/docs/factf', 'Factures fournisseurs'], ['#/docs/avoirf', 'Avoirs fournisseurs'], ['#/reglements/fournisseur', 'Règlements fournisseurs'], ['#/fournisseurs', 'Fournisseurs']]],
+  ['Stock', [['#/articles', 'Articles'], ['#/stock', 'Mouvements de stock']]],
+  ['Administration', [['#/settings', 'Paramètres'], ['#/audit', "Journal d'audit"]]],
+];
+function navKey() {
+  const [, r, a, b] = location.hash.split('?')[0].split('/');
+  if (r === 'doc') return '#/docs/' + (a === 'new' ? b : App.S.docs[a]?.kind);
+  if (r === 'client') return '#/clients';
+  if (r === 'fournisseur') return '#/fournisseurs';
+  if (r === 'article') return '#/articles';
+  if (r === 'reglements') return '#/reglements/' + (a || 'client');
+  if (r === 'devis') return '#/docs/devis';
+  if (r === 'factures') return '#/docs/facture';
+  if (r === 'docs') return '#/docs/' + a;
+  return '#/' + (r || 'dashboard');
+}
+function layout(content) {
+  const key = navKey();
+  const side = h('nav', { class: 'side', onclick: e => { if (e.target.tagName === 'A') document.body.classList.remove('nav-open'); } },
+    brandEl(), NAV.map(([g, items]) => [h('h6', {}, t(g)), items.map(([href, l]) => h('a', { href, class: href === key ? 'on' : '' }, t(l)))]));
+  const top = h('div', { class: 'top' },
+    h('button', { class: 'btn sm burger', onclick: () => document.body.classList.toggle('nav-open'), title: 'Menu' }, '☰'),
+    h('b', {}, App.S.company?.name || ''),
+    h('button', { class: 'btn sm', onclick: palette }, '⌕ ' + t('Rechercher') + ' ', h('kbd', {}, 'Ctrl K')),
+    h('button', { class: 'btn sm', onclick: helpModal }, '? ' + t('Aide')),
+    h('span', { class: 'sp' }),
+    App.S.conflicts.length ? h('span', { class: 'pill', style: 'color:var(--err)' }, '⚠ Numéros en double : ' + App.S.conflicts.join(', ')) : null,
+    h('span', { class: 'pill ok', title: App.store.label }, '● ' + (App.store.kind === 'folder' ? t('Synchronisé') : 'Local')),
+    h('span', { class: 'muted' }, App.user?.name),
+    h('button', { class: 'btn sm', onclick: () => { sessionStorage.removeItem('bg-user'); App.user = null; render(); } }, t('Déconnexion')),
+    h('button', { class: 'btn sm', onclick: () => setLang(LANG === 'fr' ? 'ar' : 'fr') }, LANG === 'fr' ? 'ع' : 'FR'));
+  return h('div', { class: 'layout' }, side, h('div', { class: 'main' }, top, h('div', { class: 'content' }, h('div', { class: 'wrap' }, content))));
+}
+function head(title, ...right) {
+  return h('div', { class: 'hrow' },
+    location.hash !== '#/dashboard' && h('button', { class: 'btn', onclick: () => history.back() }, '← ' + t('Retour')),
+    h('h1', {}, title), h('span', { class: 'sp' }), right);
+}
+
+/* ======================= Routeur ======================= */
+function render() {
+  if (!App.S) return;
+  App.dirty = false; App.onSave = App.onValidate = App.onPrint = null;
+  if (!App.S.company) return screenSetup();
+  if (!App.user) return screenLogin();
+  const [, route, a, b] = (location.hash.split('?')[0] || '#/dashboard').split('/');
+  let view;
+  switch (route) {
+    case 'clients': view = viewParties('client'); break;
+    case 'client': view = viewPartyForm('client', a); break;
+    case 'fournisseurs': view = viewParties('fournisseur'); break;
+    case 'fournisseur': view = viewPartyForm('fournisseur', a); break;
+    case 'articles': view = viewArticles(); break;
+    case 'article': view = viewArticleForm(a); break;
+    case 'stock': view = viewStock(); break;
+    case 'docs': view = viewDocs(a); break;
+    case 'devis': view = viewDocs('devis'); break;
+    case 'factures': view = viewDocs('facture'); break;
+    case 'doc': view = a === 'new' ? viewDocEditor(null, b) : viewDocEditor(a); break;
+    case 'reglements': view = viewPayments(a === 'fournisseur' ? 'fournisseur' : 'client'); break;
+    case 'settings': view = viewSettings(); break;
+    case 'audit': view = viewAudit(); break;
+    default: view = viewDashboard();
+  }
+  mount(layout(view));
+  const first = $('.content [autofocus]') || $('.content .search');
+  if (first) first.focus();
+}
+window.addEventListener('hashchange', () => { if (App.dirty && !confirm('Quitter sans enregistrer ?')) return; render(); });
+
+/* ======================= Composants ======================= */
+function buildForm(fields, data) {
+  const inputs = {};
+  const el = h('div', { class: 'form' }, fields.map(f => {
+    let inp;
+    const v = data[f.k] ?? f.def ?? '';
+    if (f.type === 'checkbox') {
+      inp = h('input', { type: 'checkbox', checked: !!v });
+      inputs[f.k] = inp;
+      return h('label', { class: 'chk' }, inp, f.label);
+    }
+    if (f.type === 'select') inp = h('select', { class: 'inp' }, f.options.map(([val, lab]) => h('option', { value: val, selected: String(val) === String(v) }, lab)));
+    else if (f.type === 'textarea') inp = h('textarea', { class: 'inp' }, v);
+    else inp = h('input', { class: 'inp' + (f.type === 'number' ? ' num' : ''), type: f.type === 'number' ? 'text' : (f.type || 'text'), inputmode: f.type === 'number' ? 'decimal' : null, value: v, placeholder: f.ph || '', autofocus: f.autofocus });
+    inputs[f.k] = inp;
+    return h('label', { class: f.w === 4 ? 'w4' : f.w === 2 ? 'w2' : '' }, f.label, inp);
+  }));
+  el.addEventListener('input', () => { App.dirty = true; });
+  const values = () => Object.fromEntries(fields.map(f => {
+    const i = inputs[f.k];
+    return [f.k, f.type === 'checkbox' ? i.checked : f.type === 'number' ? num(i.value) : i.value.trim()];
+  }));
+  return { el, values, inputs };
+}
+function listView({ cols, rows, onOpen, csvName, filter }) {
+  const search = h('input', { class: 'inp search', placeholder: t('Rechercher') + '…', style: 'max-width:320px' });
+  const count = h('span', { class: 'muted' });
+  const tbody = h('tbody');
+  const draw = () => {
+    const q = search.value.toLowerCase().trim();
+    const list = q ? rows.filter(r => cols.map(c => c.get(r)).join(' ').toLowerCase().includes(q)) : rows;
+    count.textContent = list.length + ' ' + t('lignes');
+    tbody.replaceChildren(...(list.length ? list.map(r => h('tr', { class: onOpen ? 'click' : '', onclick: onOpen ? () => onOpen(r) : null },
+      cols.map(c => h('td', { class: c.num ? 'num' : '' }, c.cell ? c.cell(r) : c.get(r))))) : [h('tr', {}, h('td', { colspan: cols.length, class: 'empty' }, t('Aucun élément')))]));
+  };
+  search.addEventListener('input', draw);
+  search.addEventListener('keydown', e => { if (e.key === 'Enter') { const tr = $('tr.click', tbody); if (tr) tr.click(); } });
+  draw();
+  return h('div', { class: 'card', style: 'padding:0' },
+    h('div', { class: 'tools', style: 'padding:12px 12px 0' }, search, count, filter,
+      csvName && h('button', { class: 'btn sm', onclick: () => download(csvName + '.csv', csv([cols.map(c => c.label), ...rows.map(r => cols.map(c => c.get(r)))]), 'text/csv') }, t('Exporter CSV'))),
+    h('table', { class: 't' }, h('thead', {}, h('tr', {}, cols.map(c => h('th', { class: c.num ? 'num' : '' }, c.label)))), tbody));
+}
+function modal(content, { onClose } = {}) {
+  const bg = h('div', { class: 'modal-bg', onclick: e => { if (e.target === bg) close(); } }, h('div', { class: 'modal' }, content));
+  const close = () => { bg.remove(); onClose && onClose(); };
+  bg.close = close; document.body.append(bg);
+  return bg;
+}
+
+/* ======================= Tableau de bord ======================= */
+function viewDashboard() {
+  const S = App.S, now = today(), ym = now.slice(0, 7), y = now.slice(0, 4);
+  const val = k => Object.values(S.docs).filter(d => d.kind === k && d.status !== 'draft');
+  const net = (plus, minus, pred) => val(plus).filter(pred).reduce((s, d) => s + d.totals.htNet, 0) - val(minus).filter(pred).reduce((s, d) => s + d.totals.htNet, 0);
+  const caOf = pred => net('facture', 'avoir', pred);
+  const caMonth = caOf(d => d.date?.startsWith(ym)), caYear = caOf(d => d.date?.startsWith(y));
+  const achatsYear = net('factf', 'avoirf', d => d.date?.startsWith(y));
+  const creances = Object.values(S.clients).reduce((s, c) => s + Math.max(0, c.solde), 0);
+  const dettes = Object.values(S.suppliers).reduce((s, c) => s + Math.max(0, c.solde), 0);
+  const unpaid = val('facture').filter(d => d.paid < d.totals.ttc - 0.0005);
+  const months = Array.from({ length: 12 }, (_, i) => caOf(d => d.date?.startsWith(`${y}-${String(i + 1).padStart(2, '0')}`)));
+  const mx = Math.max(...months, 1);
+  const overdue = unpaid.filter(d => { const c = S.clients[partyOf(d)]; const due = new Date(d.date); due.setDate(due.getDate() + num(c?.delai)); return due.toISOString().slice(0, 10) < now; });
+  const blOpen = val('bl').filter(d => d.status === 'validated');
+  const supUnpaid = val('factf').filter(d => d.paid < d.totals.ttc - 0.0005);
+  const top = {}; for (const d of val('facture').filter(d => d.date?.startsWith(y))) for (const l of d.lines) top[l.designation] = (top[l.designation] || 0) + lineHT(l);
+  const topList = Object.entries(top).sort((a, b) => b[1] - a[1]).slice(0, 5);
+  const lowStock = Object.values(S.articles).filter(a => a.stocked && a.stock <= num(a.stockMin));
+  return h('div', {},
+    h('div', { class: 'hrow' }, h('h1', {}, t('Tableau de bord')), h('span', { class: 'sp' }), h('span', { class: 'muted' }, fdate(now))),
+    h('div', { class: 'kpis' },
+      kpi(t("Chiffre d'affaires du mois (HT)"), fmt(caMonth)), kpi(t("Chiffre d'affaires de l'année (HT)"), fmt(caYear)),
+      kpi("Achats de l'année (HT)", fmt(achatsYear)), kpi(t('Créances clients'), fmt(creances)),
+      kpi('Dettes fournisseurs', fmt(dettes)), kpi(t('Factures impayées'), unpaid.length)),
+    h('div', { class: 'grid2' },
+      h('div', { class: 'card' }, h('b', {}, t('Ventes HT par mois') + ' ' + y),
+        h('div', { class: 'bars' }, months.map((v, i) => h('div', { title: fmt(v) }, h('i', { style: `height:${(Math.max(v, 0) / mx) * 85}%` }), ['Jan', 'Fév', 'Mar', 'Avr', 'Mai', 'Juin', 'Juil', 'Août', 'Sep', 'Oct', 'Nov', 'Déc'][i])))),
+      h('div', { class: 'card' }, h('b', {}, t('À traiter')),
+        h('ul', {}, !overdue.length && !lowStock.length && !blOpen.length && !supUnpaid.length ? h('li', { class: 'muted' }, 'Rien d\'urgent.') : null,
+          overdue.map(d => h('li', {}, h('a', { href: '#/doc/' + d.id }, `${d.number} · ${partyName(d)} : échue, reste ${fmt(d.totals.ttc - d.paid)}`))),
+          blOpen.length ? h('li', {}, h('a', { href: '#/docs/bl' }, `${blOpen.length} bon(s) de livraison à facturer`)) : null,
+          supUnpaid.length ? h('li', {}, h('a', { href: '#/docs/factf' }, `${supUnpaid.length} facture(s) fournisseur à régler`)) : null,
+          lowStock.map(a => h('li', {}, h('a', { href: '#/article/' + a.id }, `Stock bas : ${a.designation} (${a.stock})`)))),
+        h('b', {}, 'Meilleurs articles de l\'année'),
+        h('ol', {}, topList.map(([n, v]) => h('li', {}, `${n} · ${fmt(v)}`))))),
+    h('div', { style: 'display:flex;gap:10px;margin-top:16px;flex-wrap:wrap' },
+      h('a', { class: 'btn pri', href: '#/doc/new/facture' }, '+ Facture'), h('a', { class: 'btn', href: '#/doc/new/bl' }, '+ Bon de livraison'),
+      h('a', { class: 'btn', href: '#/doc/new/devis' }, '+ Devis'), h('a', { class: 'btn', href: '#/doc/new/factf' }, '+ Facture fournisseur'),
+      h('a', { class: 'btn', href: '#/client/new' }, '+ Client'), h('a', { class: 'btn', href: '#/article/new' }, '+ Article')),
+    keysLegend());
+}
+const kpi = (l, v) => h('div', { class: 'card kpi' }, h('small', {}, l), h('b', {}, v));
+const SHORTCUTS = [['F2', 'Nouvelle facture'], ['F3', 'Nouveau devis'], ['F4', 'Nouveau bon de livraison'], ['F6', 'Nouvelle facture fournisseur'],
+['F8', 'Nouveau client'], ['F9', 'Nouvel article'], ['Ctrl K', 'Recherche rapide'],
+['Entrée', 'Champ suivant'], ['Ctrl S', 'Enregistrer'], ['Ctrl Entrée', 'Valider le document'], ['Ctrl P', 'Imprimer'], ['F1', 'Tous les raccourcis'], ['Échap', 'Fermer']];
+function keysLegend() { return h('div', { class: 'keys' }, h('b', {}, t('Raccourcis clavier')), SHORTCUTS.map(([k, l]) => h('span', {}, h('kbd', {}, k), ' ', l))); }
+
+/* ======================= Tiers (clients, fournisseurs) ======================= */
+const PT = {
+  client: { coll: 'clients', ev: 'client', label: 'Client', plural: 'Clients', list: '#/clients', route: 'client', prefix: 'C', side: 'vente', newLabel: 'Nouveau client', inv: 'facture' },
+  fournisseur: { coll: 'suppliers', ev: 'supplier', label: 'Fournisseur', plural: 'Fournisseurs', list: '#/fournisseurs', route: 'fournisseur', prefix: 'F', side: 'achat', newLabel: 'Nouveau fournisseur', inv: 'factf' },
+};
+function viewParties(type) {
+  const P = PT[type], rows = Object.values(App.S[P.coll]).sort((a, b) => a.name.localeCompare(b.name));
+  return h('div', {}, head(t(P.plural), h('a', { class: 'btn pri', href: `#/${P.route}/new` }, '+ ' + t(P.newLabel))),
+    listView({
+      csvName: P.coll, rows, onOpen: r => location.hash = `#/${P.route}/` + r.id, cols: [
+        { label: 'Code', get: r => r.code || '' }, { label: t('Nom'), get: r => r.name }, { label: t('Ville'), get: r => r.city || '' },
+        { label: t('Téléphone'), get: r => r.phone || '' }, { label: t('Matricule fiscal'), get: r => r.mf || '' },
+        { label: t('Solde'), num: true, get: r => fmt(r.solde) }]
+    }));
+}
+const PARTY_FIELDS = type => [
+  { k: 'name', label: 'Nom / raison sociale *', w: 2, autofocus: true }, { k: 'code', label: 'Code' }, { k: 'mf', label: 'Matricule fiscal' },
+  { k: 'address', label: 'Adresse', w: 2 }, { k: 'city', label: 'Ville' }, { k: 'phone', label: 'Téléphone' },
+  { k: 'email', label: 'E-mail' }, { k: 'delai', label: 'Délai de paiement (jours)', type: 'number', def: 0 },
+  type === 'client' ? { k: 'plafond', label: 'Plafond de crédit', type: 'number', def: 0 } : { k: 'rib', label: 'RIB' },
+  { k: 'soldeInitial', label: 'Solde initial', type: 'number', def: 0 },
+  type === 'client' ? { k: 'exonere', label: 'Client exonéré de TVA', type: 'checkbox' } : { k: 'retenueDefaut', label: 'Soumis à la retenue à la source', type: 'checkbox', def: true },
+  { k: 'notes', label: 'Notes', type: 'textarea', w: 4 }];
+const CLIENT_FIELDS = () => PARTY_FIELDS('client');
+function nextPartyCode(type) { const P = PT[type]; return P.prefix + String(Object.keys(App.S[P.coll]).length + 1).padStart(4, '0'); }
+function viewPartyForm(type, id) {
+  const P = PT[type], isNew = id === 'new', c = isNew ? {} : App.S[P.coll][id];
+  if (!c) return h('p', {}, P.label + ' introuvable.');
+  const f = buildForm(PARTY_FIELDS(type), c);
+  const save = async () => {
+    const v = f.values(); if (!v.name) return toast('Le nom est obligatoire.');
+    if (isNew && !v.code) v.code = nextPartyCode(type);
+    await emit(P.ev + '.upsert', { id: isNew ? uid() : id, ...v }); App.dirty = false; toast(P.label + ' enregistré'); location.hash = P.list;
+  };
+  App.onSave = save;
+  const docs = isNew ? [] : Object.values(App.S.docs).filter(d => partyOf(d) === id && KINDS[d.kind].side === P.side).sort((a, b) => (b.date || '').localeCompare(a.date || ''));
+  return h('div', {}, head(isNew ? t(P.newLabel) : c.name,
+    !isNew && h('button', { class: 'btn dan', onclick: async () => { if (docs.length) return toast('Ce tiers a des documents : suppression impossible.'); if (confirm('Supprimer ?')) { await emit(P.ev + '.delete', { id }); location.hash = P.list; } } }, t('Supprimer')),
+    !isNew && h('a', { class: 'btn', href: `#/doc/new/${P.inv}?party=${id}` }, '+ ' + KINDS[P.inv].label),
+    h('button', { class: 'btn pri', onclick: save }, t('Enregistrer'))),
+    h('div', { class: 'card' }, f.el),
+    !isNew && h('div', { style: 'margin-top:16px' },
+      h('div', { class: 'kpis' }, kpi(t('Solde'), fmt(c.solde)), kpi(type === 'client' ? 'CA HT' : 'Achats HT', fmt(c.ca))),
+      h('h3', {}, 'Historique'), docsTable(docs, P.side)));
+}
+
+/* ======================= Articles ======================= */
+function viewArticles() {
+  const rows = Object.values(App.S.articles).sort((a, b) => (a.ref || '').localeCompare(b.ref || ''));
+  return h('div', {}, head(t('Articles'), h('a', { class: 'btn pri', href: '#/article/new' }, '+ ' + t('Nouvel article'))),
+    listView({
+      csvName: 'articles', rows, onOpen: r => location.hash = '#/article/' + r.id, cols: [
+        { label: t('Référence'), get: r => r.ref || '' }, { label: t('Désignation'), get: r => r.designation }, { label: 'Famille', get: r => r.famille || '' },
+        { label: 'PU HT', num: true, get: r => fmt(r.pu) }, { label: 'TVA %', num: true, get: r => r.tva },
+        { label: 'Stock', num: true, get: r => r.stocked ? String(r3(r.stock)) : '—' }]
+    }));
+}
+function viewArticleForm(id) {
+  const isNew = id === 'new', S = App.S, a = isNew ? { tva: S.settings.tvaRates[0], fodec: S.settings.fodecDefault, stocked: true, unite: 'U' } : S.articles[id];
+  if (!a) return h('p', {}, 'Article introuvable.');
+  const f = buildForm([
+    { k: 'designation', label: 'Désignation *', w: 2, autofocus: true }, { k: 'ref', label: 'Référence' }, { k: 'barcode', label: 'Code-barres' },
+    { k: 'famille', label: 'Famille' }, { k: 'unite', label: 'Unité' }, { k: 'pu', label: 'Prix de vente HT', type: 'number', def: 0 }, { k: 'pa', label: 'Prix d\'achat HT', type: 'number', def: 0 },
+    { k: 'tva', label: 'TVA %', type: 'select', options: S.settings.tvaRates.map(r => [r, r + ' %']) },
+    { k: 'stockInitial', label: 'Stock initial', type: 'number', def: 0 }, { k: 'stockMin', label: 'Stock minimum (alerte)', type: 'number', def: 0 },
+    { k: 'fodec', label: 'Soumis au FODEC', type: 'checkbox' }, { k: 'stocked', label: 'Article stocké (sinon : service)', type: 'checkbox' },
+  ], a);
+  const save = async () => {
+    const v = f.values(); if (!v.designation) return toast('La désignation est obligatoire.');
+    v.tva = num(v.tva);
+    if (isNew && !v.ref) v.ref = 'A' + String(Object.keys(S.articles).length + 1).padStart(4, '0');
+    await emit('article.upsert', { id: isNew ? uid() : id, ...v }); App.dirty = false; toast('Article enregistré'); location.hash = '#/articles';
+  };
+  App.onSave = save;
+  return h('div', {}, head(isNew ? t('Nouvel article') : a.designation,
+    !isNew && h('button', { class: 'btn dan', onclick: async () => { if (confirm('Supprimer cet article ?')) { await emit('article.delete', { id }); location.hash = '#/articles'; } } }, t('Supprimer')),
+    h('button', { class: 'btn pri', onclick: save }, t('Enregistrer'))),
+    h('div', { class: 'card' }, f.el),
+    !isNew && a.stocked && h('p', { class: 'muted' }, 'Stock actuel : ', h('b', {}, String(r3(a.stock))), ' ', a.unite || ''));
+}
+
+function viewStock() {
+  const S = App.S, rows = [...S.moves].reverse();
+  return h('div', {}, head(t('Mouvements de stock')),
+    h('p', { class: 'muted' }, 'Calculé à partir des documents validés : bons de livraison, factures, avoirs avec retour, réceptions, factures et avoirs fournisseurs.'),
+    listView({
+      csvName: 'mouvements-stock', rows, onOpen: r => location.hash = '#/doc/' + r.docId, cols: [
+        { label: t('Date'), get: r => fdate(r.date) }, { label: 'Document', get: r => S.docs[r.docId]?.number || '' },
+        { label: 'Type', get: r => KINDS[S.docs[r.docId]?.kind]?.label || '' }, { label: 'Tiers', get: r => S.docs[r.docId] ? partyName(S.docs[r.docId]) : '' },
+        { label: t('Référence'), get: r => S.articles[r.articleId]?.ref || '' }, { label: t('Désignation'), get: r => S.articles[r.articleId]?.designation || '' },
+        { label: 'Entrée', num: true, get: r => r.qty > 0 ? String(r.qty) : '' }, { label: 'Sortie', num: true, get: r => r.qty < 0 ? String(-r.qty) : '' }]
+    }));
+}
+
+/* ======================= Documents (ventes et achats) ======================= */
+function docsTable(docs, side) {
+  side = side || 'vente';
+  return listView({
+    rows: docs, onOpen: r => location.hash = '#/doc/' + r.id, csvName: 'documents', cols: [
+      { label: t('N°'), get: r => r.number || '(brouillon)' }, { label: 'Type', get: r => KINDS[r.kind].label },
+      { label: t('Date'), get: r => fdate(r.date) }, { label: t(PARTY[side].label), get: r => partyName(r) },
+      ...(side === 'achat' ? [{ label: 'Réf. fournisseur', get: r => r.refFournisseur || '' }] : []),
+      { label: t('Total TTC'), num: true, get: r => fmt(r.totals.ttc) },
+      { label: t('Statut'), get: r => docStatus(r)[1], cell: r => { const [c, l] = docStatus(r); return h('span', { class: 'badge ' + c }, l); } }]
+  });
+}
+function viewDocs(kind) {
+  const K = KINDS[kind]; if (!K) return h('p', {}, 'Page introuvable.');
+  const docs = Object.values(App.S.docs).filter(d => d.kind === kind).sort((a, b) => (b.date || '').localeCompare(a.date || '') || (b.number || '~').localeCompare(a.number || '~'));
+  return h('div', {}, head(t(K.plural),
+    (kind === 'bl' || kind === 'recep') && h('button', { class: 'btn', onclick: () => groupInvoice(kind) }, kind === 'bl' ? 'Facturer plusieurs BL' : 'Facturer plusieurs réceptions'),
+    h('a', { class: 'btn pri', href: '#/doc/new/' + kind }, '+ ' + K.label)),
+    docsTable(docs, K.side));
+}
+
+// Crée un document à partir d'un ou plusieurs documents validés (devis → BL, BL → facture, facture → avoir…)
+async function convertDocs(ids, toKind) {
+  const S = App.S, srcs = ids.map(i => S.docs[i]).filter(Boolean);
+  if (!srcs.length) return;
+  const T = KINDS[toKind], first = srcs[0], nid = uid();
+  const fromStock = srcs.some(s => KINDS[s.kind].stock !== 0);
+  const p = {
+    id: nid, kind: toKind, date: today(), [PARTY[T.side].key]: partyOf(first), lines: srcs.flatMap(s => structuredClone(s.lines || [])),
+    remiseGlobale: srcs.length === 1 ? num(first.remiseGlobale) : 0, exonere: !!first.exonere, timbre: T.timbre ? S.settings.timbre : 0,
+    notes: srcs.length > 1 ? 'Selon ' + srcs.map(s => s.number).join(', ') : (first.notes || ''), fromDoc: first.id, fromDocs: ids,
+    refFournisseur: first.refFournisseur || '', noStock: T.retour ? false : fromStock, retour: false,
+  };
+  await emit('doc.save', p);
+  if (!T.retour) for (const s of srcs) await emit('doc.convert', { id: s.id, to: nid });
+  App.dirty = false;
+  toast(T.label + ' créé(e) depuis ' + srcs.map(s => s.number).join(', '));
+  location.hash = '#/doc/' + nid;
+}
+function groupInvoice(kind) {
+  const S = App.S, K = KINDS[kind], P = PARTY[K.side], target = K.side === 'vente' ? 'facture' : 'factf';
+  const open = Object.values(S.docs).filter(d => d.kind === kind && d.status === 'validated');
+  const partyIds = [...new Set(open.map(partyOf))];
+  if (!partyIds.length) return toast('Aucun document validé à facturer.');
+  const sel = h('select', { class: 'inp' }, partyIds.map(id => h('option', { value: id }, S[P.coll][id]?.name || '?')));
+  const box = h('div', { style: 'margin:12px 0;display:grid;gap:6px' });
+  const draw = () => box.replaceChildren(...open.filter(d => partyOf(d) === sel.value).map(d =>
+    h('label', { class: 'chk' }, h('input', { type: 'checkbox', checked: true, value: d.id }), `${d.number} · ${fdate(d.date)} · ${fmt(d.totals.ttc)}`)));
+  sel.addEventListener('change', draw); draw();
+  const m = modal(h('div', {}, h('h3', { style: 'margin-top:0' }, 'Facturer plusieurs ' + K.plural.toLowerCase()), h('label', {}, t(P.label), sel), box,
+    h('button', {
+      class: 'btn pri', onclick: async () => {
+        const ids = $$('input:checked', box).map(i => i.value);
+        if (!ids.length) return toast('Cochez au moins un document.');
+        m.close(); await convertDocs(ids, target);
+      }
+    }, 'Créer la facture')));
+}
+
+function viewDocEditor(id, newKind) {
+  const S = App.S;
+  const params = new URLSearchParams(location.hash.split('?')[1] || '');
+  let doc;
+  if (id) { doc = S.docs[id]; if (!doc) return h('p', {}, 'Document introuvable.'); doc = structuredClone(doc); }
+  else {
+    const K0 = KINDS[newKind]; if (!K0) return h('p', {}, 'Type de document inconnu.');
+    doc = { id: uid(), kind: newKind, date: today(), [PARTY[K0.side].key]: params.get('party') || params.get('client') || '', lines: [], remiseGlobale: 0, timbre: K0.timbre ? S.settings.timbre : 0, notes: S.settings.notes || '', status: 'draft', _new: true };
+  }
+  const K = KINDS[doc.kind], side = K.side, P = PARTY[side], parties = S[P.coll];
+  const ro = doc.status !== 'draft';
+  const priceOf = a => side === 'achat' ? num(a.pa) : num(a.pu);
+  const blank = () => ({ articleId: '', designation: '', qty: 1, pu: 0, remise: 0, tva: S.settings.tvaRates[0], fodec: side === 'vente' && !!S.settings.fodecDefault });
+  if (!doc.lines.length && !ro) doc.lines.push(blank());
+
+  const artList = h('datalist', { id: 'art-list' }, Object.values(S.articles).map(a => h('option', { value: a.ref + ' — ' + a.designation })));
+  const findArt = v => { v = (v || '').trim().toLowerCase(); if (!v) return null; return Object.values(S.articles).find(a => (a.ref + ' — ' + a.designation).toLowerCase() === v || (a.ref || '').toLowerCase() === v || (a.barcode && a.barcode.toLowerCase() === v) || a.designation.toLowerCase() === v); };
+  const fillFromArt = (l, a) => { Object.assign(l, { articleId: a.id, designation: a.designation, pu: priceOf(a), tva: parties[partyOf(doc)]?.exonere ? 0 : num(a.tva), fodec: !!a.fodec }); };
+
+  // En-tête
+  const partySel = h('select', { class: 'inp', disabled: ro, autofocus: !ro && !partyOf(doc) },
+    h('option', { value: '' }, '—'), Object.values(parties).sort((a, b) => a.name.localeCompare(b.name)).map(c => h('option', { value: c.id, selected: c.id === partyOf(doc) }, c.name)));
+  const dateInp = h('input', { class: 'inp', type: 'date', value: doc.date, disabled: ro });
+  const exo = h('input', { type: 'checkbox', checked: !!doc.exonere, disabled: ro });
+  const retour = h('input', { type: 'checkbox', checked: !!doc.retour, disabled: ro });
+  const refF = h('input', { class: 'inp', value: doc.refFournisseur || '', disabled: ro, placeholder: K.pay ? 'N° de sa facture' : 'N° de son document' });
+  partySel.addEventListener('change', () => { doc[P.key] = partySel.value; if (parties[doc[P.key]]?.exonere) { exo.checked = doc.exonere = true; refreshTotals(); } });
+  dateInp.addEventListener('change', () => doc.date = dateInp.value);
+  exo.addEventListener('change', () => { doc.exonere = exo.checked; refreshTotals(); });
+  retour.addEventListener('change', () => { doc.retour = retour.checked; App.dirty = true; });
+  refF.addEventListener('input', () => { doc.refFournisseur = refF.value; });
+
+  // Lignes
+  const tbody = h('tbody');
+  const rowEl = (l, i) => {
+    const tot = h('td', { class: 'num c-tot' }, fmt(lineHT(l)));
+    const inp = (k, cls, type = 'text') => {
+      const el = h('input', { value: l[k], disabled: ro, class: type === 'num' ? 'num' : '', inputmode: type === 'num' ? 'decimal' : null });
+      el.addEventListener('input', () => { l[k] = type === 'num' ? num(el.value) : el.value; tot.textContent = fmt(lineHT(l)); refreshTotals(); App.dirty = true; });
+      return h('td', { class: cls }, el);
+    };
+    const art = h('input', { list: 'art-list', value: S.articles[l.articleId]?.ref || '', placeholder: 'Réf. ou nom', disabled: ro });
+    art.addEventListener('change', () => { const a = findArt(art.value); if (a) { fillFromArt(l, a); art.value = a.ref; redrawLines(i, 2); refreshTotals(); } });
+    const tva = h('select', { disabled: ro }, [...new Set([...S.settings.tvaRates, num(l.tva)])].map(r => h('option', { value: r, selected: num(r) === num(l.tva) }, r)));
+    tva.addEventListener('change', () => { l.tva = num(tva.value); refreshTotals(); App.dirty = true; });
+    const fod = h('input', { type: 'checkbox', checked: !!l.fodec, disabled: ro, style: 'width:auto' });
+    fod.addEventListener('change', () => { l.fodec = fod.checked; refreshTotals(); App.dirty = true; });
+    return h('tr', {}, h('td', { class: 'c-art' }, art), inp('designation', ''), inp('qty', 'c-q', 'num'), inp('pu', 'c-pu', 'num'), inp('remise', 'c-r', 'num'),
+      h('td', { class: 'c-tva' }, tva), h('td', { class: 'c-f' }, fod), tot,
+      h('td', {}, !ro && h('button', { class: 'btn sm', tabindex: -1, title: 'Supprimer la ligne', onclick: () => { doc.lines.splice(i, 1); if (!doc.lines.length) doc.lines.push(blank()); redrawLines(); refreshTotals(); } }, '×')));
+  };
+  const redrawLines = (focusRow, focusCol) => {
+    tbody.replaceChildren(...doc.lines.map(rowEl));
+    if (focusRow != null) { const tr = tbody.children[focusRow]; const el = tr && $$('input,select', tr)[focusCol || 0]; if (el) { el.focus(); el.select && el.select(); } }
+  };
+  redrawLines();
+  const addLine = () => { doc.lines.push(blank()); redrawLines(doc.lines.length - 1, 0); };
+
+  // Scan code-barres / référence
+  const scan = h('input', { class: 'inp', placeholder: 'Scanner un code-barres ou taper une référence puis Entrée', disabled: ro, style: 'max-width:480px;margin:14px 0 8px' });
+  scan.addEventListener('keydown', e => {
+    if (e.key !== 'Enter' || e.ctrlKey || e.metaKey) return; e.preventDefault(); e.stopPropagation();
+    const a = findArt(scan.value); if (!a) { toast('Article introuvable'); return; }
+    const ex = doc.lines.find(l => l.articleId === a.id);
+    if (ex) ex.qty = num(ex.qty) + 1;
+    else { let l = doc.lines[doc.lines.length - 1]; if (!l || l.designation) { l = blank(); doc.lines.push(l); } fillFromArt(l, a); }
+    scan.value = ''; redrawLines(); refreshTotals(); App.dirty = true;
+  });
+
+  // Pied
+  const remG = h('input', { class: 'inp num', value: doc.remiseGlobale || 0, disabled: ro });
+  remG.addEventListener('input', () => { doc.remiseGlobale = num(remG.value); refreshTotals(); });
+  const timbre = h('input', { class: 'inp num', value: fmt(doc.timbre ?? 0).replace(/\s/g, ''), disabled: ro });
+  timbre.addEventListener('input', () => { doc.timbre = num(timbre.value); refreshTotals(); });
+  const notes = h('textarea', { class: 'inp', disabled: ro }, doc.notes || '');
+  notes.addEventListener('input', () => { doc.notes = notes.value; App.dirty = true; });
+  const totBox = h('div', { class: 'card totals' }), words = h('p', { class: 'muted' });
+  const refreshTotals = () => {
+    const T = ro ? doc.totals : computeTotals(doc, S.settings);
+    totBox.replaceChildren(...[
+      h('div', {}, h('span', {}, 'Total brut HT'), h('span', {}, fmt(T.brut))),
+      T.remise ? h('div', {}, h('span', {}, 'Remise'), h('span', {}, '-' + fmt(T.remise))) : null,
+      h('div', {}, h('span', {}, 'Total HT net'), h('span', {}, fmt(T.htNet))),
+      T.fodec ? h('div', {}, h('span', {}, `FODEC ${S.settings.fodecRate} %`), h('span', {}, fmt(T.fodec))) : null,
+      Object.entries(T.tva).filter(([r]) => num(r) > 0).map(([r, x]) => h('div', {}, h('span', {}, `TVA ${r} %`), h('span', {}, fmt(x.montant)))),
+      T.timbre ? h('div', {}, h('span', {}, 'Droit de timbre'), h('span', {}, fmt(T.timbre))) : null,
+      h('div', { class: 'big' }, h('span', {}, t('Total TTC')), h('span', {}, fmt(T.ttc)))].flat(Infinity).filter(Boolean));
+    words.textContent = amountWords(T.ttc);
+  };
+  refreshTotals();
+
+  // Actions
+  const collect = () => { doc.lines = doc.lines.filter(l => l.designation || l.articleId); const { _new, totals, paid, ...rest } = doc; return rest; };
+  const check = (forValidate) => {
+    if (!partyOf(doc) && (K.pay || forValidate)) { toast('Choisissez un ' + P.label.toLowerCase() + '.'); partySel.focus(); return false; }
+    if (forValidate && !doc.lines.some(l => l.designation)) { toast('Ajoutez au moins une ligne.'); return false; }
+    if (forValidate && S.settings.blockNegativeStock && K.stock < 0 && !doc.noStock && (!K.retour || doc.retour)) {
+      for (const l of doc.lines) { const a = S.articles[l.articleId]; if (a && a.stocked && a.stock - num(l.qty) < 0) { toast(`Stock insuffisant : ${a.designation}`); return false; } }
+    }
+    return true;
+  };
+  const save = async (silent) => {
+    if (ro || !check(false)) return false;
+    await emit('doc.save', collect()); App.dirty = false;
+    if (!silent) { toast('Enregistré'); if (doc._new) location.replace('#/doc/' + doc.id); }
+    return true;
+  };
+  const doValidate = async () => {
+    if (!(await save(true))) return false;
+    await emit('doc.validate', { id: doc.id, number: nextNumber(doc.kind, doc.date), totals: computeTotals(App.S.docs[doc.id], App.S.settings) });
+    return true;
+  };
+  const validate = async () => {
+    if (ro || !check(true)) return;
+    if (!confirm(`Valider ce document (${K.label.toLowerCase()}) ? Il recevra son numéro définitif et ne pourra plus être modifié.`)) return;
+    if (!(await doValidate())) return;
+    toast('Validé : ' + App.S.docs[doc.id].number); location.hash = '#/doc/' + doc.id; render();
+  };
+  const convert = async (tk) => {
+    if (!ro) { if (!check(true) || !(await doValidate())) return; }
+    await convertDocs([doc.id], tk);
+  };
+  const print = async () => { if (!ro && App.dirty) await save(true); printDoc(App.S.docs[doc.id] || { ...doc, totals: computeTotals(doc, S.settings) }); };
+  App.onSave = () => save(); App.onValidate = validate; App.onPrint = print;
+
+  const editor = h('div', {},
+    h('div', { class: 'card' }, h('div', { class: 'form' },
+      h('label', { class: 'w2' }, t(P.label) + (K.pay ? ' *' : ''), h('div', { style: 'display:flex;gap:6px' }, partySel, !ro && h('button', { class: 'btn', title: t(PT[P.type].newLabel), onclick: () => quickParty(P.type) }, '+'))),
+      h('label', {}, t('Date'), dateInp),
+      side === 'achat' ? h('label', {}, 'Référence fournisseur', refF) : h('label', { class: 'chk', style: 'grid-column:auto' }, exo, 'Exonération / suspension de TVA'),
+      side === 'achat' && h('label', { class: 'chk' }, exo, 'Achat en suspension de TVA'),
+      K.retour && h('label', { class: 'chk' }, retour, side === 'vente' ? 'Retour de marchandise : remettre les articles en stock' : 'Retour au fournisseur : sortir les articles du stock'),
+      doc.noStock && h('p', { class: 'muted w4', style: 'margin:0' }, 'Le stock a déjà été mouvementé par le document d\'origine.'))),
+    scan,
+    h('div', { class: 'card', style: 'padding:6px' }, h('table', { class: 't lines' },
+      h('thead', {}, h('tr', {}, ['Article', t('Désignation'), 'Qté', 'P.U. HT', 'Remise %', 'TVA %', 'FODEC', t('Total HT'), ''].map((x, i) => h('th', { class: [2, 3, 4, 7].includes(i) ? 'num' : '' }, x)))), tbody),
+      !ro && h('button', { class: 'btn sm', style: 'margin:6px', onclick: addLine }, '+ Ligne')),
+    artList,
+    h('div', { style: 'display:flex;gap:16px;margin-top:14px;align-items:flex-start;flex-wrap:wrap' },
+      h('div', { style: 'flex:1;min-width:280px' },
+        h('div', { class: 'form', style: 'grid-template-columns:1fr 1fr' },
+          h('label', {}, 'Remise globale %', remG), K.timbre ? h('label', {}, 'Droit de timbre', timbre) : h('span'),
+          h('label', { class: 'w4' }, 'Notes imprimées', notes)),
+        words),
+      totBox),
+    K.pay && ro ? paymentsBlock(doc) : null);
+
+  // Entrée = champ suivant ; dernière cellule => nouvelle ligne
+  editor.addEventListener('keydown', e => {
+    if (e.key !== 'Enter' || e.ctrlKey || e.metaKey || e.target.tagName === 'TEXTAREA' || e.target === scan || e.target.tagName === 'BUTTON') return;
+    e.preventDefault();
+    const fields = $$('input:not([disabled]):not([type=checkbox]),select:not([disabled])', editor).filter(x => x !== scan && x.offsetParent);
+    const i = fields.indexOf(e.target);
+    const inLines = tbody.contains(e.target);
+    const lastOfLines = inLines && e.target.closest('tr') === tbody.lastElementChild && $$('input:not([type=checkbox]),select', e.target.closest('tr')).pop() === e.target;
+    if (lastOfLines) return addLine();
+    if (i >= 0 && fields[i + 1]) { fields[i + 1].focus(); fields[i + 1].select && fields[i + 1].select(); }
+  });
+  editor.addEventListener('input', () => { if (!ro) App.dirty = true; });
+
+  const [sc, sl] = doc._new ? ['draft', t('Brouillon')] : docStatus(S.docs[doc.id]);
+  const title = doc.number ? K.label + ' ' + doc.number : (doc._new ? K.label + ' · nouveau' : K.label + ' (brouillon)');
+  const srcLinks = (doc.fromDocs || (doc.fromDoc ? [doc.fromDoc] : [])).map(i => S.docs[i]).filter(Boolean);
+  const avoirs = Object.values(S.docs).filter(a => a.fromDoc === doc.id && KINDS[a.kind].retour);
+  const convs = (K.conv || []).filter(tk => KINDS[tk].retour ? ro && doc.status !== 'draft' : doc.status !== 'converted');
+  return h('div', {}, head(title, h('span', { class: 'badge ' + sc }, sl),
+    srcLinks.map(s => h('a', { class: 'btn sm', href: '#/doc/' + s.id }, '↩ ' + s.number)),
+    doc.convertedTo && S.docs[doc.convertedTo] && h('a', { class: 'btn sm', href: '#/doc/' + doc.convertedTo }, '→ ' + (S.docs[doc.convertedTo].number || KINDS[S.docs[doc.convertedTo].kind].label)),
+    avoirs.map(a => h('a', { class: 'btn sm', href: '#/doc/' + a.id }, '→ ' + (a.number || 'Avoir brouillon'))),
+    !ro && !doc._new && h('button', { class: 'btn dan', onclick: async () => { if (confirm('Supprimer ce brouillon ?')) { await emit('doc.delete', { id: doc.id }); App.dirty = false; location.hash = '#/docs/' + doc.kind; } } }, t('Supprimer')),
+    h('button', { class: 'btn', onclick: print }, t('Imprimer / PDF')),
+    convs.map(tk => h('button', { class: 'btn', onclick: () => convert(tk) }, (KINDS[tk].retour ? 'Créer un ' : '→ ') + KINDS[tk].label.toLowerCase())),
+    !ro && h('button', { class: 'btn', onclick: () => save() }, t('Enregistrer')),
+    !ro && h('button', { class: 'btn pri', onclick: validate }, t('Valider'))), editor);
+}
+function quickParty(type) {
+  const P = PT[type], f = buildForm(PARTY_FIELDS(type).slice(0, 6), {});
+  const m = modal(h('div', {}, h('h3', { style: 'margin-top:0' }, t(P.newLabel)), f.el,
+    h('div', { style: 'display:flex;gap:8px;margin-top:14px' }, h('button', {
+      class: 'btn pri', onclick: async () => {
+        const v = f.values(); if (!v.name) return toast('Le nom est obligatoire.');
+        const id = uid(); await emit(P.ev + '.upsert', { id, ...v, code: v.code || nextPartyCode(type) });
+        const sel = $('.content select'); m.close();
+        if (sel) { sel.append(h('option', { value: id }, v.name)); sel.value = id; sel.dispatchEvent(new Event('change')); }
+      }
+    }, t('Enregistrer')), h('button', { class: 'btn', onclick: () => m.close() }, 'Annuler'))));
+  setTimeout(() => $('.modal input')?.focus(), 30);
+}
+
+/* ======================= Règlements et retenues à la source ======================= */
+const MODES = ['Espèces', 'Chèque', 'Virement', 'Traite', 'Carte'];
+function paymentsBlock(doc) {
+  const S = App.S, pays = Object.values(S.payments).filter(p => p.docId === doc.id);
+  const avoirs = Object.values(S.docs).filter(a => a.fromDoc === doc.id && KINDS[a.kind].retour && a.status !== 'draft');
+  const reste = r3(doc.totals.ttc - doc.paid);
+  return h('div', { class: 'card', style: 'margin-top:16px' },
+    h('div', { class: 'hrow', style: 'margin:0 0 8px' }, h('b', {}, 'Règlements'), h('span', { class: 'sp' }), h('span', {}, 'Reste à payer : ', h('b', {}, fmt(reste))),
+      reste > 0.0005 && h('button', { class: 'btn pri sm', onclick: () => paymentModal(doc) }, '+ Règlement')),
+    pays.length || avoirs.length ? h('table', { class: 't' }, h('tbody', {},
+      pays.map(p => h('tr', {}, h('td', {}, fdate(p.date)), h('td', {}, p.mode), h('td', {}, p.ref || ''),
+        h('td', {}, num(p.retenue) ? `Retenue ${p.retenueRate} % : ${fmt(p.retenue)}` : ''), h('td', { class: 'num' }, fmt(p.amount)),
+        h('td', { class: 'num' }, num(p.retenue) ? h('button', { class: 'btn sm', onclick: () => printRetenue(p) }, 'Certificat') : null, ' ',
+          h('button', { class: 'btn sm dan', onclick: async () => { if (confirm('Supprimer ce règlement ?')) { await emit('payment.delete', { id: p.id }); render(); } } }, '×')))),
+      avoirs.map(a => h('tr', {}, h('td', {}, fdate(a.date)), h('td', {}, 'Avoir'), h('td', {}, h('a', { href: '#/doc/' + a.id }, a.number)), h('td', {}), h('td', { class: 'num' }, fmt(a.totals.ttc)), h('td', {}))))) : h('p', { class: 'muted' }, 'Aucun règlement.'));
+}
+function paymentModal(doc) {
+  const S = App.S, side = KINDS[doc.kind].side, reste = r3(doc.totals.ttc - doc.paid);
+  const rets = S.settings.retenues || [];
+  const sup = side === 'achat' ? S.suppliers[partyOf(doc)] : null;
+  const already = Object.values(S.payments).some(p => p.docId === doc.id && num(p.retenue));
+  const auto = side === 'achat' && !already && sup?.retenueDefaut !== false ? rets.findIndex(r => r.min > 0 && doc.totals.ttc >= r.min) : -1;
+  const fields = [
+    { k: 'amount', label: 'Montant payé', type: 'number', def: reste, autofocus: true }, { k: 'date', label: 'Date', type: 'date', def: today() },
+    { k: 'mode', label: 'Mode', type: 'select', options: MODES.map(m => [m, m]) }, { k: 'ref', label: 'N° chèque / référence' }, { k: 'echeance', label: 'Échéance (chèque, traite)', type: 'date' },
+  ];
+  if (side === 'achat') fields.push({ k: 'ret', label: 'Retenue à la source', type: 'select', w: 2, def: auto >= 0 ? String(auto) : '', options: [['', 'Aucune'], ...rets.map((r, i) => [String(i), `${r.label} (${r.rate} %)`])] });
+  const f = buildForm(fields, {});
+  const info = h('p', { class: 'muted' });
+  const upd = () => {
+    if (side !== 'achat') return;
+    const r = rets[f.inputs.ret.value];
+    const ret = r ? r3(doc.totals.ttc * num(r.rate) / 100) : 0;
+    f.inputs.amount.value = fmt(Math.max(0, reste - ret)).replace(/\s/g, '');
+    info.textContent = r ? `Retenue ${r.rate} % sur ${fmt(doc.totals.ttc)} TTC = ${fmt(ret)} · net à payer ${fmt(reste - ret)}` : '';
+  };
+  if (side === 'achat') { f.inputs.ret.addEventListener('change', upd); upd(); }
+  const m = modal(h('div', {}, h('h3', { style: 'margin-top:0' }, 'Règlement · ' + doc.number), f.el, info,
+    h('div', { style: 'display:flex;gap:8px;margin-top:14px' }, h('button', {
+      class: 'btn pri', onclick: async () => {
+        const v = f.values(); const r = side === 'achat' ? rets[v.ret] : null; delete v.ret;
+        const retenue = r ? r3(doc.totals.ttc * num(r.rate) / 100) : 0;
+        if (v.amount <= 0 && !retenue) return toast('Montant invalide');
+        const party = side === 'achat' ? 'fournisseur' : 'client';
+        await emit('payment.add', { id: uid(), docId: doc.id, party, partyId: partyOf(doc), ...(party === 'client' ? { clientId: partyOf(doc) } : {}), ...v, retenue, retenueRate: r ? num(r.rate) : 0, retenueLabel: r ? r.label : '', retenueBase: r ? doc.totals.ttc : 0 });
+        m.close(); toast('Règlement enregistré'); render();
+      }
+    }, t('Enregistrer')), h('button', { class: 'btn', onclick: () => m.close() }, 'Annuler'))));
+  setTimeout(() => $('.modal input')?.select(), 30);
+}
+function viewPayments(party) {
+  const S = App.S, side = party === 'fournisseur' ? 'achat' : 'vente', P = PARTY[side];
+  const rows = Object.values(S.payments).filter(p => (p.party || 'client') === party).sort((a, b) => (b.date || '').localeCompare(a.date || ''));
+  const totRet = rows.reduce((s, p) => s + num(p.retenue), 0);
+  return h('div', {}, head(t(party === 'fournisseur' ? 'Règlements fournisseurs' : 'Règlements clients')),
+    h('p', { class: 'muted' }, 'Un règlement s\'ajoute depuis une facture validée (bouton « + Règlement »).',
+      side === 'achat' && totRet ? ` Total des retenues à la source : ${fmt(totRet)}.` : ''),
+    listView({
+      csvName: 'reglements-' + party, rows, onOpen: r => location.hash = '#/doc/' + r.docId, cols: [
+        { label: t('Date'), get: r => fdate(r.date) }, { label: t(P.label), get: r => S[P.coll][r.partyId || r.clientId]?.name || '' },
+        { label: 'Facture', get: r => S.docs[r.docId]?.number || '' }, { label: 'Mode', get: r => r.mode }, { label: 'Référence', get: r => r.ref || '' },
+        { label: 'Échéance', get: r => fdate(r.echeance) },
+        ...(side === 'achat' ? [{ label: 'Retenue', num: true, get: r => num(r.retenue) ? fmt(r.retenue) : '' }] : []),
+        { label: 'Montant', num: true, get: r => fmt(r.amount) }]
+    }));
+}
+
+/* ======================= Impression ======================= */
+function printHtml(html, title) {
+  $('#print-area').innerHTML = html;
+  const old = document.title; document.title = title;
+  window.print(); document.title = old;
+}
+function companyBlock(c) {
+  return `<h2>${esc(c.name)}</h2>${esc(c.address || '')} ${esc(c.zip || '')} ${esc(c.city || '')}<br>
+  ${c.phone ? 'Tél : ' + esc(c.phone) + '<br>' : ''}${c.email ? esc(c.email) + '<br>' : ''}${c.mf ? 'MF : ' + esc(c.mf) : ''} ${c.rc ? ' · RC : ' + esc(c.rc) : ''}`;
+}
+function printDoc(d) {
+  const S = App.S, K = KINDS[d.kind], c = S.company || {}, pl = PARTY[K.side], cl = S[pl.coll][partyOf(d)] || {}, T = d.totals;
+  const tvaRows = Object.entries(T.tva).map(([r, x]) => `<tr><td>${r} %</td><td class="num">${fmt(x.base)}</td><td class="num">${fmt(x.montant)}</td></tr>`).join('');
+  const refs = (d.fromDocs || (d.fromDoc ? [d.fromDoc] : [])).map(i => S.docs[i]?.number).filter(Boolean);
+  const isBL = d.kind === 'bl' || d.kind === 'recep';
+  const sig = isBL ? ['Signature et cachet', 'Reçu par (nom, date, signature)'] : ['Cachet et signature', K.side === 'vente' ? 'Signature du client' : 'Signature du fournisseur'];
+  printHtml(`<div class="doc-print">
+  <div class="hd"><div>${companyBlock(c)}</div>
+  <div style="text-align:right"><h2>${esc(K.label.toUpperCase())}</h2><b>N° ${esc(d.number || 'BROUILLON')}</b><br>Date : ${fdate(d.date)}
+  ${refs.length ? '<br>Réf. : ' + esc(refs.join(', ')) : ''}${d.refFournisseur ? '<br>Réf. fournisseur : ' + esc(d.refFournisseur) : ''}</div></div>
+  <div style="display:flex;justify-content:flex-end;margin-top:12px"><div class="cl"><small>${pl.label}</small><br><b>${esc(cl.name || '')}</b><br>${esc(cl.address || '')} ${esc(cl.city || '')}<br>${cl.mf ? 'MF : ' + esc(cl.mf) : ''}${cl.phone ? '<br>Tél : ' + esc(cl.phone) : ''}</div></div>
+  <table><thead><tr><th>Réf.</th><th>Désignation</th><th>Qté</th><th>P.U. HT</th><th>Rem. %</th><th>TVA %</th><th>Total HT</th></tr></thead><tbody>
+  ${d.lines.map(l => `<tr><td>${esc(S.articles[l.articleId]?.ref || '')}</td><td>${esc(l.designation)}</td><td class="num">${r3(l.qty)}</td><td class="num">${fmt(l.pu)}</td><td class="num">${num(l.remise) || ''}</td><td class="num">${d.exonere ? 0 : l.tva}</td><td class="num">${fmt(lineHT(l))}</td></tr>`).join('')}
+  </tbody></table>
+  <div class="tt"><div class="words">Arrêté${d.kind === 'facture' || d.kind === 'factf' ? 'e la présente facture' : ' le présent document'} à la somme de :<br><b>${amountWords(T.ttc)}</b>
+  <table style="width:100%;margin-top:10px"><thead><tr><th>Taux TVA</th><th>Base</th><th>Montant</th></tr></thead><tbody>${tvaRows}</tbody></table>
+  ${d.exonere ? '<p>Opération en exonération / suspension de TVA.</p>' : ''}${d.notes ? '<p>' + esc(d.notes).replace(/\n/g, '<br>') + '</p>' : ''}</div>
+  <table><tbody><tr><td>Total brut HT</td><td class="num">${fmt(T.brut)}</td></tr>${T.remise ? `<tr><td>Remise</td><td class="num">-${fmt(T.remise)}</td></tr>` : ''}
+  <tr><td>Total HT net</td><td class="num">${fmt(T.htNet)}</td></tr>${T.fodec ? `<tr><td>FODEC</td><td class="num">${fmt(T.fodec)}</td></tr>` : ''}
+  <tr><td>Total TVA</td><td class="num">${fmt(T.tvaTotal)}</td></tr>${T.timbre ? `<tr><td>Droit de timbre</td><td class="num">${fmt(T.timbre)}</td></tr>` : ''}
+  <tr><th>Total TTC</th><th class="num">${fmt(T.ttc)}</th></tr></tbody></table></div>
+  <div class="sig"><div>${sig[0]}</div><div>${sig[1]}</div></div>
+  ${S.settings.footer ? `<p style="text-align:center;font-size:8.5pt;color:#555;border-top:1px solid #ddd;padding-top:4px">${esc(S.settings.footer)}</p>` : ''}
+  </div>`, (d.number || K.label) + ' ' + (cl.name || ''));
+}
+function printRetenue(p) {
+  const S = App.S, c = S.company || {}, sup = S.suppliers[p.partyId] || {}, d = S.docs[p.docId] || {};
+  printHtml(`<div class="doc-print">
+  <div class="hd"><div>${companyBlock(c)}</div><div style="text-align:right"><h2>CERTIFICAT DE RETENUE<br>D'IMPÔT À LA SOURCE</h2>Date : ${fdate(p.date)}</div></div>
+  <table style="margin-top:18px"><tbody>
+  <tr><th style="width:40%">Payeur (organisme qui retient)</th><td>${esc(c.name || '')} · MF ${esc(c.mf || '')}<br>${esc(c.address || '')} ${esc(c.city || '')}</td></tr>
+  <tr><th>Bénéficiaire</th><td>${esc(sup.name || '')} · MF ${esc(sup.mf || '')}<br>${esc(sup.address || '')} ${esc(sup.city || '')}</td></tr>
+  <tr><th>Pièce</th><td>Facture ${esc(d.number || '')}${d.refFournisseur ? ' (réf. fournisseur ' + esc(d.refFournisseur) + ')' : ''} du ${fdate(d.date)}</td></tr>
+  <tr><th>Nature</th><td>${esc(p.retenueLabel || '')}</td></tr>
+  <tr><th>Montant brut (TTC)</th><td class="num">${fmt(p.retenueBase || d.totals?.ttc)}</td></tr>
+  <tr><th>Taux</th><td class="num">${p.retenueRate} %</td></tr>
+  <tr><th>Montant retenu</th><td class="num"><b>${fmt(p.retenue)}</b></td></tr>
+  <tr><th>Montant net payé</th><td class="num">${fmt(p.amount)}</td></tr>
+  </tbody></table>
+  <p>Arrêté le montant retenu à la somme de : <b>${amountWords(p.retenue)}</b></p>
+  <div class="sig"><div>Cachet et signature du payeur</div><div></div></div></div>`, 'Retenue ' + (sup.name || ''));
+}
+
+/* ======================= Paramètres ======================= */
+function viewSettings() {
+  const S = App.S, st = S.settings;
+  const comp = buildForm([
+    { k: 'name', label: 'Raison sociale', w: 2 }, { k: 'mf', label: 'Matricule fiscal' }, { k: 'rc', label: 'Registre de commerce' },
+    { k: 'address', label: 'Adresse', w: 2 }, { k: 'city', label: 'Ville' }, { k: 'zip', label: 'Code postal' },
+    { k: 'phone', label: 'Téléphone' }, { k: 'email', label: 'E-mail' }, { k: 'rib', label: 'RIB', w: 2 }], S.company);
+  const tax = buildForm([
+    { k: 'tvaRates', label: 'Taux de TVA (%)', def: st.tvaRates.join(', ') }, { k: 'timbre', label: 'Droit de timbre par facture', type: 'number' },
+    { k: 'fodecRate', label: 'Taux FODEC (%)', type: 'number' }, { k: '_sp', label: '', type: 'hidden' },
+    { k: 'fodecDefault', label: 'FODEC appliqué par défaut (nouveaux articles et lignes de vente)', type: 'checkbox' },
+    { k: 'blockNegativeStock', label: 'Bloquer les ventes en stock négatif', type: 'checkbox' },
+    { k: 'notes', label: 'Notes par défaut sur les documents', type: 'textarea', w: 4 }, { k: 'footer', label: 'Pied de page des documents', w: 4 }],
+    { ...st, tvaRates: st.tvaRates.join(', ') });
+  const pref = buildForm(Object.entries(KINDS).map(([k, K]) => ({ k, label: K.label, def: (st.prefixes || {})[k] || K.prefix })), {});
+  // retenues à la source
+  let rets = structuredClone(st.retenues || DEFAULT_RETENUES);
+  const retBody = h('tbody');
+  const drawRets = () => retBody.replaceChildren(...rets.map((r, i) => {
+    const cell = (k, cls) => { const el = h('input', { class: 'inp ' + (cls || ''), value: r[k] }); el.addEventListener('input', () => { r[k] = cls ? num(el.value) : el.value; App.dirty = true; }); return h('td', {}, el); };
+    return h('tr', {}, cell('label'), cell('rate', 'num'), cell('min', 'num'), h('td', {}, h('button', { class: 'btn sm', onclick: () => { rets.splice(i, 1); drawRets(); } }, '×')));
+  }));
+  drawRets();
+  const saveAll = async () => {
+    await emit('company.set', comp.values());
+    const v = tax.values();
+    const rates = v.tvaRates.split(/[,; ]+/).filter(Boolean).map(num).filter((x, i, a) => a.indexOf(x) === i);
+    await emit('settings.set', {
+      tvaRates: rates.length ? rates : [19, 13, 7, 0], timbre: v.timbre, fodecRate: v.fodecRate, fodecDefault: v.fodecDefault, blockNegativeStock: v.blockNegativeStock,
+      notes: v.notes, footer: v.footer, prefixes: Object.fromEntries(Object.entries(pref.values()).map(([k, x]) => [k, x || KINDS[k].prefix])),
+      retenues: rets.filter(r => r.label),
+    });
+    App.dirty = false; toast('Paramètres enregistrés'); render();
+  };
+  App.onSave = saveAll;
+  const isAdmin = App.user.role === 'admin';
+  const users = Object.values(S.users);
+  const addUser = () => {
+    const f = buildForm([{ k: 'name', label: 'Nom', autofocus: true }, { k: 'pin', label: 'Code PIN (4 à 8 chiffres)', type: 'password' }, { k: 'role', label: 'Rôle', type: 'select', options: [['user', 'Utilisateur'], ['admin', 'Administrateur']] }], {});
+    const m = modal(h('div', {}, h('h3', { style: 'margin-top:0' }, 'Nouvel utilisateur'), f.el, h('button', {
+      class: 'btn pri', style: 'margin-top:12px', onclick: async () => {
+        const v = f.values(); if (!v.name || !/^\d{4,8}$/.test(v.pin)) return toast('Nom et PIN de 4 à 8 chiffres requis');
+        const salt = uid(); await emit('user.upsert', { id: uid(), name: v.name, role: v.role, salt, pinHash: await sha256(salt + v.pin), active: true }); m.close(); render();
+      }
+    }, t('Enregistrer'))));
+  };
+  const exportBackup = () => download(`belloges-sauvegarde-${today()}.json`, JSON.stringify({ app: 'BelloGes', version: 1, exportedAt: new Date().toISOString(), events: App.events }), 'application/json');
+  const importBackup = () => {
+    const inp = h('input', { type: 'file', accept: '.json' });
+    inp.onchange = async () => {
+      try {
+        const data = JSON.parse(await inp.files[0].text());
+        const fresh = (data.events || []).filter(e => e && e.id && !App.ids.has(e.id));
+        if (!fresh.length) return toast('Rien de nouveau dans cette sauvegarde.');
+        if (!confirm(`Fusionner ${fresh.length} opérations de la sauvegarde ?`)) return;
+        await App.store.append(fresh); ingest(fresh); toast('Sauvegarde fusionnée'); render();
+      } catch (e) { alert('Fichier invalide : ' + e.message); }
+    };
+    inp.click();
+  };
+  const devName = h('input', { class: 'inp', value: DEVICE_NAME(), style: 'max-width:220px' });
+  devName.addEventListener('change', () => { localStorage.setItem('bg-device-name', devName.value); toast('Nom du poste enregistré'); });
+  return h('div', {}, head(t('Paramètres'), isAdmin && h('button', { class: 'btn pri', onclick: saveAll }, t('Enregistrer'))),
+    !isAdmin && h('div', { class: 'warn' }, 'Seul un administrateur peut modifier les paramètres.'),
+    h('h3', {}, 'Société'), h('div', { class: 'card' }, comp.el),
+    h('h3', {}, 'Taxes et documents'), h('div', { class: 'card' }, tax.el,
+      h('p', { class: 'muted' }, 'Droit de timbre : 1,000 DT en général. Vérifiez les taux avec votre comptable à chaque loi de finances.')),
+    h('h3', {}, 'Numérotation (préfixes)'), h('div', { class: 'card' }, pref.el, h('p', { class: 'muted' }, 'Format : PRÉFIXE-ANNÉE-0001, une série par type de document et par année.')),
+    h('h3', {}, 'Retenues à la source proposées au règlement fournisseur'), h('div', { class: 'card' },
+      h('table', { class: 't' }, h('thead', {}, h('tr', {}, h('th', {}, 'Libellé'), h('th', { class: 'num' }, 'Taux %'), h('th', { class: 'num' }, 'À partir de (TTC)'), h('th', {}))), retBody),
+      h('button', { class: 'btn sm', style: 'margin-top:8px', onclick: () => { rets.push({ label: '', rate: 0, min: 0 }); drawRets(); } }, '+ Retenue')),
+    h('h3', {}, 'Utilisateurs'), h('div', { class: 'card' },
+      h('table', { class: 't' }, h('tbody', {}, users.map(u => h('tr', {}, h('td', {}, u.name), h('td', {}, u.role === 'admin' ? 'Administrateur' : 'Utilisateur'), h('td', {}, u.active === false ? 'Désactivé' : 'Actif'),
+        h('td', { class: 'num' }, isAdmin && u.id !== App.user.id && h('button', { class: 'btn sm', onclick: async () => { await emit('user.upsert', { id: u.id, active: u.active === false }); render(); } }, u.active === false ? 'Activer' : 'Désactiver')))))),
+      isAdmin && h('button', { class: 'btn sm', style: 'margin-top:10px', onclick: addUser }, '+ Utilisateur')),
+    h('h3', {}, 'Données, postes et sauvegarde'), h('div', { class: 'card' },
+      h('p', {}, 'Emplacement : ', h('b', {}, App.store.label)),
+      h('p', {}, 'Ce poste : ', devName, ' ', h('span', { class: 'muted' }, '(' + DEVICE + ')')),
+      h('p', { class: 'muted' }, App.store.kind === 'folder'
+        ? 'Pour travailler à plusieurs postes, ouvrez exactement le même dossier (par exemple synchronisé par Google Drive pour ordinateur) sur chaque poste.'
+        : 'Les données sont dans ce navigateur uniquement. Faites des sauvegardes régulières, ou passez à un dossier.'),
+      h('div', { style: 'display:flex;gap:8px;flex-wrap:wrap' },
+        h('button', { class: 'btn', onclick: exportBackup }, 'Télécharger une sauvegarde'),
+        isAdmin && h('button', { class: 'btn', onclick: importBackup }, 'Restaurer / fusionner une sauvegarde'),
+        isAdmin && h('button', { class: 'btn', onclick: async () => { if (confirm('Changer d\'emplacement ? Pensez à télécharger une sauvegarde d\'abord pour la restaurer au nouvel endroit.')) { await IDB.del('store'); clearInterval(App.timer); App.S = null; screenStore(); } } }, 'Changer d\'emplacement'))));
+}
+
+/* ======================= Journal d'audit ======================= */
+const EV_LABEL = {
+  'company.set': 'Société', 'settings.set': 'Paramètres', 'user.upsert': 'Utilisateur', 'client.upsert': 'Client', 'client.delete': 'Client supprimé',
+  'supplier.upsert': 'Fournisseur', 'supplier.delete': 'Fournisseur supprimé',
+  'article.upsert': 'Article', 'article.delete': 'Article supprimé', 'doc.save': 'Document enregistré', 'doc.validate': 'Document validé',
+  'doc.convert': 'Document transformé', 'doc.delete': 'Brouillon supprimé', 'payment.add': 'Règlement', 'payment.delete': 'Règlement supprimé',
+};
+function viewAudit() {
+  const S = App.S, rows = [...App.events].reverse();
+  const label = e => {
+    const p = e.p || {};
+    if (e.type.startsWith('client')) return S.clients[p.id]?.name || p.name || '';
+    if (e.type.startsWith('supplier')) return S.suppliers[p.id]?.name || p.name || '';
+    if (e.type.startsWith('article')) return S.articles[p.id]?.designation || p.designation || '';
+    if (e.type.startsWith('doc')) { const d = S.docs[p.id]; return p.number || d?.number || (d ? KINDS[d.kind].label + ' brouillon' : (KINDS[p.kind]?.label || '')); }
+    if (e.type.startsWith('user')) return S.users[p.id]?.name || '';
+    if (e.type.startsWith('payment')) return p.amount ? fmt(p.amount) : '';
+    return '';
+  };
+  return h('div', {}, head(t("Journal d'audit")),
+    h('p', { class: 'muted' }, 'Chaque opération est enregistrée avec la date, le poste et l\'utilisateur. Le journal ne s\'efface pas depuis le logiciel.'),
+    listView({
+      csvName: 'journal-audit', rows, cols: [
+        { label: 'Date et heure', get: e => fdt(e.t) }, { label: 'Utilisateur', get: e => S.users[e.u]?.name || '—' }, { label: 'Poste', get: e => e.d },
+        { label: 'Action', get: e => EV_LABEL[e.type] || e.type }, { label: 'Élément', get: label },
+        { label: 'Champs', get: e => Object.keys(e.p || {}).filter(k => !['id', 'salt', 'pinHash', 'lines', 'totals'].includes(k)).slice(0, 8).join(', ') }]
+    }));
+}
+
+/* ======================= Recherche rapide & aide ======================= */
+function palette() {
+  if ($('.modal-bg')) return;
+  const S = App.S;
+  const items = [
+    ...NAV.flatMap(([, it]) => it.map(([href, l]) => ({ l: t(l), s: 'Page', href }))),
+    ...Object.entries(KINDS).map(([k, K]) => ({ l: 'Nouveau : ' + K.label, s: 'Action', href: '#/doc/new/' + k })),
+    { l: t('Nouveau client'), s: 'Action', href: '#/client/new' }, { l: 'Nouveau fournisseur', s: 'Action', href: '#/fournisseur/new' }, { l: t('Nouvel article'), s: 'Action', href: '#/article/new' },
+    ...Object.values(S.clients).map(c => ({ l: c.name, s: 'Client ' + (c.city || ''), href: '#/client/' + c.id })),
+    ...Object.values(S.suppliers).map(c => ({ l: c.name, s: 'Fournisseur ' + (c.city || ''), href: '#/fournisseur/' + c.id })),
+    ...Object.values(S.articles).map(a => ({ l: a.ref + ' — ' + a.designation, s: 'Article', href: '#/article/' + a.id })),
+    ...Object.values(S.docs).filter(d => KINDS[d.kind]).map(d => ({ l: (d.number || KINDS[d.kind].label + ' brouillon') + ' · ' + partyName(d), s: KINDS[d.kind].label + ' ' + fmt(d.totals.ttc), href: '#/doc/' + d.id })),
+  ];
+  const inp = h('input', { class: 'inp', placeholder: 'Pages, clients, fournisseurs, articles, documents…' });
+  const list = h('div', { style: 'margin-top:10px' });
+  let sel = 0, found = [];
+  const draw = () => {
+    const q = inp.value.toLowerCase().trim();
+    found = (q ? items.filter(i => (i.l + ' ' + i.s).toLowerCase().includes(q)) : items).slice(0, 12);
+    sel = Math.min(sel, Math.max(0, found.length - 1));
+    list.replaceChildren(...found.map((it, i) => h('div', { class: 'pal-item' + (i === sel ? ' sel' : ''), onclick: () => go(it) }, h('span', {}, it.l), h('span', { class: 'muted' }, it.s))));
+  };
+  const go = it => { m.close(); location.hash = it.href; };
+  inp.addEventListener('input', () => { sel = 0; draw(); });
+  inp.addEventListener('keydown', e => {
+    if (e.key === 'ArrowDown') { sel = Math.min(sel + 1, found.length - 1); draw(); e.preventDefault(); }
+    if (e.key === 'ArrowUp') { sel = Math.max(sel - 1, 0); draw(); e.preventDefault(); }
+    if (e.key === 'Enter' && found[sel]) go(found[sel]);
+  });
+  const m = modal(h('div', {}, inp, list)); draw(); inp.focus();
+}
+function helpModal() {
+  if ($('.modal-bg')) return;
+  modal(h('div', {}, h('h3', { style: 'margin-top:0' }, t('Raccourcis clavier')),
+    h('table', { class: 't' }, h('tbody', {}, SHORTCUTS.map(([k, l]) => h('tr', {}, h('td', {}, h('kbd', {}, k)), h('td', {}, l)))))));
+}
+document.addEventListener('keydown', e => {
+  if (!App.S || !App.user || !App.S.company) return;
+  const k = e.key, ctrl = e.ctrlKey || e.metaKey;
+  if (k === 'Escape') { const m = $('.modal-bg'); if (m) { m.close(); e.preventDefault(); } document.body.classList.remove('nav-open'); return; }
+  if (ctrl && k.toLowerCase() === 'k') { e.preventDefault(); return palette(); }
+  if (ctrl && k.toLowerCase() === 's') { e.preventDefault(); if (App.onSave) App.onSave(); return; }
+  if (ctrl && k === 'Enter') { e.preventDefault(); if (App.onValidate) App.onValidate(); return; }
+  if (ctrl && k.toLowerCase() === 'p' && App.onPrint) { e.preventDefault(); App.onPrint(); return; }
+  if ($('.modal-bg')) return;
+  const go = href => { e.preventDefault(); location.hash = href; };
+  if (k === 'F1') { e.preventDefault(); helpModal(); }
+  else if (k === 'F2') go('#/doc/new/facture');
+  else if (k === 'F3') go('#/doc/new/devis');
+  else if (k === 'F4') go('#/doc/new/bl');
+  else if (k === 'F6') go('#/doc/new/factf');
+  else if (k === 'F8') go('#/client/new');
+  else if (k === 'F9') go('#/article/new');
+});
+window.addEventListener('beforeunload', e => { if (App.dirty) { e.preventDefault(); e.returnValue = ''; } });
+
+boot().catch(err => { console.error(err); $('#app').textContent = 'Erreur au démarrage : ' + err.message; });
