@@ -192,13 +192,33 @@ const partyName = d => (App.S[PARTY[KINDS[d.kind].side].coll][partyOf(d)] || {})
 
 // Taux usuels en Tunisie (à vérifier avec le comptable à chaque loi de finances)
 const DEFAULT_RETENUES = [
-  { label: 'Marchés et achats ≥ 1 000 DT TTC, cas général', rate: 1.5, min: 1000 },
-  { label: 'Achats ≥ 1 000 DT, fournisseur soumis à l\'IS au taux de 20 %', rate: 1, min: 1000 },
-  { label: 'Achats ≥ 1 000 DT, entreprise au régime de 10 %', rate: 0.5, min: 1000 },
-  { label: 'Honoraires, commissions, courtages (forfaitaire)', rate: 10, min: 0 },
-  { label: 'Honoraires BNC au réel / sociétés', rate: 3, min: 0 },
-  { label: 'Loyers', rate: 10, min: 0 },
+  { label: 'Achats ≥ 1 000 DT TTC, cas général', rate: 1.5, min: 1000, code: 'RS7_000001' },
+  { label: 'Achats ≥ 1 000 DT, fournisseur soumis à l\'IS au taux de 15 %', rate: 1, min: 1000, code: 'RS7_000002' },
+  { label: 'Achats ≥ 1 000 DT, IS à 10 % ou déduction des 2/3', rate: 0.5, min: 1000, code: 'RS7_000003' },
+  { label: 'Honoraires, commissions, courtages (forfaitaire)', rate: 10, min: 0, code: 'RS2_000001' },
+  { label: 'Honoraires BNC au réel', rate: 3, min: 0, code: 'RS2_000002' },
+  { label: 'Loyers', rate: 10, min: 0, code: 'RS1_000002' },
 ];
+// Nomenclature TEJ (schéma TEJRSCodesOperations v1.0, jibaya.tn) : codes les plus courants
+const TEJ_CODES = [
+  ['RS1_000001', 'Loyers d\'hôtels'], ['RS1_000002', 'Loyers (résidents établis)'],
+  ['RS2_000001', 'Honoraires BNC forfait, commissions, courtages'], ['RS2_000002', 'Honoraires BNC régime réel'],
+  ['RS2_000003', 'Rémunérations de performance'], ['RS2_000004', 'Artistes et droits d\'auteur'], ['RS2_000005', 'Honoraires BNC réel exonérés'],
+  ['RS3_000001', 'Revenus de capitaux mobiliers (résidents)'], ['RS5_000001', 'Dividendes (personnes physiques résidentes)'],
+  ['RS6_000001', 'Cession de fonds de commerce'], ['RS6_000002', 'Cession d\'immeubles (résidents)'],
+  ['RS7_000001', 'Achats ≥ 1 000 DT, cas général'], ['RS7_000002', 'Achats ≥ 1 000 DT, IS 15 %'], ['RS7_000003', 'Achats ≥ 1 000 DT, IS 10 % ou 2/3'],
+  ['RS7_000004', 'Commissions distributeurs télécom (PP)'], ['RS7_000005', 'Commissions distributeurs télécom (PM)'], ['RS7_000006', 'Achats ≥ 1 000 DT, autres cas'],
+  ['RS7_000007', 'Livraison de ventes en ligne'], ['RS8_000001', 'Jetons de présence (résidents)'],
+  ['RS9_000001', 'Rémunérations de non-résidents non établis'], ['RS9_000002', 'Redevances (non-résidents)'],
+  ['RS10_000001', 'Salaires et pensions'], ['RS10_000004', 'Travail occasionnel'],
+];
+const TEJ_CODE_RE = /^RS\d{1,2}_\d{6}$/;
+function guessTejCode(r) {
+  if (r.code) return r.code;
+  const rate = num(r.rate), l = (r.label || '').toLowerCase();
+  if (/loyer/.test(l)) return 'RS1_000002';
+  return { 1.5: 'RS7_000001', 1: 'RS7_000002', 0.5: 'RS7_000003', 3: 'RS2_000002', 10: 'RS2_000001' }[rate] || '';
+}
 const DEFAULT_SETTINGS = {
   tvaRates: [19, 13, 7, 0], timbre: 1, fodecRate: 1, fodecDefault: false, blockNegativeStock: false,
   prefixes: Object.fromEntries(Object.entries(KINDS).map(([k, v]) => [k, v.prefix])), footer: '', notes: '', retenues: DEFAULT_RETENUES,
@@ -436,7 +456,7 @@ function screenLogin() {
 const NAV = [
   ['Accueil', [['#/dashboard', 'Tableau de bord']]],
   ['Ventes', [['#/docs/devis', 'Devis'], ['#/docs/bl', 'Bons de livraison'], ['#/docs/facture', 'Factures'], ['#/docs/avoir', 'Avoirs'], ['#/reglements/client', 'Règlements clients'], ['#/clients', 'Clients']]],
-  ['Achats', [['#/docs/cmdf', 'Bons de commande'], ['#/docs/recep', 'Réceptions'], ['#/docs/factf', 'Factures fournisseurs'], ['#/docs/avoirf', 'Avoirs fournisseurs'], ['#/reglements/fournisseur', 'Règlements fournisseurs'], ['#/fournisseurs', 'Fournisseurs']]],
+  ['Achats', [['#/docs/cmdf', 'Bons de commande'], ['#/docs/recep', 'Réceptions'], ['#/docs/factf', 'Factures fournisseurs'], ['#/docs/avoirf', 'Avoirs fournisseurs'], ['#/reglements/fournisseur', 'Règlements fournisseurs'], ['#/fournisseurs', 'Fournisseurs'], ['#/tej', 'Déclaration TEJ']]],
   ['Stock', [['#/articles', 'Articles'], ['#/stock', 'Mouvements de stock']]],
   ['Administration', [['#/settings', 'Paramètres'], ['#/audit', "Journal d'audit"]]],
 ];
@@ -498,6 +518,7 @@ function render() {
     case 'reglements': view = viewPayments(a === 'fournisseur' ? 'fournisseur' : 'client'); break;
     case 'settings': view = viewSettings(); break;
     case 'audit': view = viewAudit(); break;
+    case 'tej': view = viewTej(); break;
     default: view = viewDashboard();
   }
   mount(layout(view));
@@ -626,6 +647,12 @@ const PARTY_FIELDS = type => [
   type === 'client' ? { k: 'plafond', label: 'Plafond de crédit', type: 'number', def: 0 } : { k: 'rib', label: 'RIB' },
   { k: 'soldeInitial', label: 'Solde initial', type: 'number', def: 0 },
   type === 'client' ? { k: 'exonere', label: 'Client exonéré de TVA', type: 'checkbox' } : { k: 'retenueDefaut', label: 'Soumis à la retenue à la source', type: 'checkbox', def: true },
+  ...(type === 'client' ? [] : [
+    { k: 'idType', label: 'Identifiant fiscal (TEJ)', type: 'select', options: [['mf', 'Matricule fiscal'], ['cin', 'CIN'], ['passeport', 'Passeport'], ['sejour', 'Carte de séjour']] },
+    { k: 'cin', label: 'N° CIN / passeport / carte' }, { k: 'dateNaissance', label: 'Date de naissance (sans MF)', type: 'date' },
+    { k: 'pays', label: 'Pays (code ISO)', def: 'TN' },
+    { k: 'categorie', label: 'Catégorie', type: 'select', options: [['PM', 'Personne morale'], ['PP', 'Personne physique']] },
+    { k: 'activite', label: 'Activité' }, { k: 'resident', label: 'Résident en Tunisie', type: 'checkbox', def: true }]),
   { k: 'notes', label: 'Notes', type: 'textarea', w: 4 }];
 const CLIENT_FIELDS = () => PARTY_FIELDS('client');
 function nextPartyCode(type) { const P = PT[type]; return P.prefix + String(Object.keys(App.S[P.coll]).length + 1).padStart(4, '0'); }
@@ -990,7 +1017,7 @@ function paymentModal(doc) {
         const retenue = r ? r3(doc.totals.ttc * num(r.rate) / 100) : 0;
         if (v.amount <= 0 && !retenue) return toast('Montant invalide');
         const party = side === 'achat' ? 'fournisseur' : 'client';
-        await emit('payment.add', { id: uid(), docId: doc.id, party, partyId: partyOf(doc), ...(party === 'client' ? { clientId: partyOf(doc) } : {}), ...v, retenue, retenueRate: r ? num(r.rate) : 0, retenueLabel: r ? r.label : '', retenueBase: r ? doc.totals.ttc : 0 });
+        await emit('payment.add', { id: uid(), docId: doc.id, party, partyId: partyOf(doc), ...(party === 'client' ? { clientId: partyOf(doc) } : {}), ...v, retenue, retenueRate: r ? num(r.rate) : 0, retenueLabel: r ? r.label : '', retenueBase: r ? doc.totals.ttc : 0, retenueCode: r ? guessTejCode(r) : '' });
         m.close(); toast('Règlement enregistré'); render();
       }
     }, t('Enregistrer')), h('button', { class: 'btn', onclick: () => m.close() }, 'Annuler'))));
@@ -1051,12 +1078,12 @@ function printDoc(d) {
 function printRetenue(p) {
   const S = App.S, c = S.company || {}, sup = S.suppliers[p.partyId] || {}, d = S.docs[p.docId] || {};
   printHtml(`<div class="doc-print">
-  <div class="hd"><div>${companyBlock(c)}</div><div style="text-align:right"><h2>CERTIFICAT DE RETENUE<br>D'IMPÔT À LA SOURCE</h2>Date : ${fdate(p.date)}</div></div>
+  <div class="hd"><div>${companyBlock(c)}</div><div style="text-align:right"><h2>CERTIFICAT DE RETENUE<br>D'IMPÔT À LA SOURCE</h2>N° ${esc(certRef(p))}<br>Date : ${fdate(p.date)}</div></div>
   <table style="margin-top:18px"><tbody>
   <tr><th style="width:40%">Payeur (organisme qui retient)</th><td>${esc(c.name || '')} · MF ${esc(c.mf || '')}<br>${esc(c.address || '')} ${esc(c.city || '')}</td></tr>
   <tr><th>Bénéficiaire</th><td>${esc(sup.name || '')} · MF ${esc(sup.mf || '')}<br>${esc(sup.address || '')} ${esc(sup.city || '')}</td></tr>
   <tr><th>Pièce</th><td>Facture ${esc(d.number || '')}${d.refFournisseur ? ' (réf. fournisseur ' + esc(d.refFournisseur) + ')' : ''} du ${fdate(d.date)}</td></tr>
-  <tr><th>Nature</th><td>${esc(p.retenueLabel || '')}</td></tr>
+  <tr><th>Nature</th><td>${esc(p.retenueLabel || '')}${retCode(p) ? ' · code ' + esc(retCode(p)) : ''}</td></tr>
   <tr><th>Montant brut (TTC)</th><td class="num">${fmt(p.retenueBase || d.totals?.ttc)}</td></tr>
   <tr><th>Taux</th><td class="num">${p.retenueRate} %</td></tr>
   <tr><th>Montant retenu</th><td class="num"><b>${fmt(p.retenue)}</b></td></tr>
@@ -1066,13 +1093,133 @@ function printRetenue(p) {
   <div class="sig"><div>Cachet et signature du payeur</div><div></div></div></div>`, 'Retenue ' + (sup.name || ''));
 }
 
+/* ======================= Déclaration TEJ (certificats de retenue, XML) ======================= */
+const retCode = p => p.retenueCode || guessTejCode({ rate: p.retenueRate, label: p.retenueLabel });
+const retPayments = () => Object.values(App.S.payments).filter(p => (p.party || 'client') === 'fournisseur' && num(p.retenue))
+  .sort((a, b) => (a.date || '').localeCompare(b.date || '') || (a.createdAt || '').localeCompare(b.createdAt || '') || a.id.localeCompare(b.id));
+function certRef(p) {
+  const y = (p.date || '').slice(0, 4), list = retPayments().filter(x => (x.date || '').slice(0, 4) === y);
+  return String(list.findIndex(x => x.id === p.id) + 1).padStart(4, '0') + '/' + y;
+}
+const mil = x => Math.round(num(x) * 1000);
+const mfKey = s => { const m = String(s || '').toUpperCase().replace(/[^0-9A-Z]/g, '').match(/^(\d{7})([A-Z])/); return m ? m[1] + m[2] : ''; };
+const dmy = d => d ? d.slice(0, 10).split('-').reverse().join('/') : '';
+const xe = s => String(s ?? '').replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&apos;' }[c]));
+function tejCertificate(p) {
+  const S = App.S, sup = S.suppliers[p.partyId] || {}, d = S.docs[p.docId] || {}, T = d.totals || {}, errs = [];
+  const ttc = mil(p.retenueBase || T.ttc), tva = mil(T.tvaTotal), ht = ttc - tva, rs = mil(p.retenue), code = retCode(p);
+  if (!TEJ_CODE_RE.test(code)) errs.push('code TEJ manquant (Paramètres > Retenues)');
+  const idType = sup.idType || 'mf', cat = sup.categorie || (idType === 'mf' ? 'PM' : 'PP');
+  let id = '';
+  if (idType === 'mf') { const k = mfKey(sup.mf); if (!k) errs.push('matricule fiscal invalide (7 chiffres + 1 lettre)'); id = `<MatriculeFiscal><TypeIdentifiant>1</TypeIdentifiant><Identifiant>${k}</Identifiant><CategorieContribuable>${cat}</CategorieContribuable></MatriculeFiscal>`; }
+  else {
+    const n = String(sup.cin || '').trim(), dn = dmy(sup.dateNaissance);
+    if (!n) errs.push('numéro d\'identité manquant'); if (!dn) errs.push('date de naissance manquante');
+    if (idType === 'cin') { if (!/^\d{8}$/.test(n)) errs.push('CIN : 8 chiffres'); id = `<CIN><TypeIdentifiant>2</TypeIdentifiant><Identifiant>${xe(n)}</Identifiant><DateNaissance>${dn}</DateNaissance><CategorieContribuable>PP</CategorieContribuable></CIN>`; }
+    else { const tag = idType === 'passeport' ? 'Passeport' : 'CarteSejour', ti = idType === 'passeport' ? 3 : 4, pays = (sup.pays || '').toUpperCase();
+      if (!/^[A-Z]{2}$/.test(pays)) errs.push('code pays ISO à 2 lettres');
+      id = `<${tag}><TypeIdentifiant>${ti}</TypeIdentifiant><Identifiant>${xe(n)}</Identifiant><DateNaissance>${dn}</DateNaissance><Pays>${pays}</Pays><CategorieContribuable>PP</CategorieContribuable></${tag}>`; }
+  }
+  const mail = String(sup.email || '').trim();
+  if (!/^[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}$/.test(mail)) errs.push('e-mail du fournisseur manquant ou invalide');
+  if (!String(sup.address || sup.city || '').trim()) errs.push('adresse du fournisseur manquante');
+  const rates = Object.entries(T.tva || {}).filter(([r, x]) => num(r) > 0 && num(x.montant)).map(([r]) => num(r));
+  const net = ttc - rs, year = (d.date || p.date || '').slice(0, 4);
+  const xml = `
+    <Certificat>
+      <Beneficiaire>
+        <IdTaxpayer>${id}</IdTaxpayer>
+        <Resident>${sup.resident === false ? 0 : 1}</Resident>
+        <NometprenonOuRaisonsociale>${xe(sup.name)}</NometprenonOuRaisonsociale>
+        <Adresse>${xe([sup.address, sup.city].filter(Boolean).join(' '))}</Adresse>${sup.activite ? `
+        <Activite>${xe(sup.activite)}</Activite>` : ''}
+        <InfosContact><AdresseMail>${xe(mail)}</AdresseMail><NumTel>${xe(sup.phone || '')}</NumTel></InfosContact>
+      </Beneficiaire>
+      <DatePayement>${dmy(p.date)}</DatePayement>
+      <Ref_certif_chez_declarant>${xe(certRef(p))}</Ref_certif_chez_declarant>
+      <ListeOperations>
+        <Operation IdTypeOperation="${code}">
+          <AnneeFacturation>${year}</AnneeFacturation>
+          <CNPC>0</CNPC>
+          <P_Charge>0</P_Charge>
+          <MontantHT>${ht}</MontantHT>
+          <TauxRS>${num(p.retenueRate).toFixed(2)}</TauxRS>${rates.length === 1 ? `
+          <TauxTVA>${rates[0].toFixed(2)}</TauxTVA>` : ''}
+          <MontantTVA>${tva}</MontantTVA>
+          <MontantTTC>${ttc}</MontantTTC>
+          <MontantRS>${rs}</MontantRS>
+          <MontantNetServi>${net}</MontantNetServi>
+        </Operation>
+      </ListeOperations>
+      <TotalPayement>
+        <TotalMontantHT>${ht}</TotalMontantHT>
+        <TotalMontantTVA>${tva}</TotalMontantTVA>
+        <TotalMontantTTC>${ttc}</TotalMontantTTC>
+        <TotalMontantRS>${rs}</TotalMontantRS>
+        <TotalMontantNetServi>${net}</TotalMontantNetServi>
+      </TotalPayement>
+    </Certificat>`;
+  return { p, sup, d, xml, errs, ht, tva, ttc, rs, net, code };
+}
+function tejXml(month, acte) {
+  const c = App.S.company || {}, [y, m] = month.split('-');
+  const certs = retPayments().filter(p => (p.date || '').slice(0, 7) === month).map(tejCertificate);
+  const errs = [];
+  const mf = mfKey(c.mf); if (!mf) errs.push('Matricule fiscal de la société invalide (Paramètres > Société) : 7 chiffres + 1 lettre.');
+  const xml = `<?xml version="1.0" encoding="UTF-8"?>
+<DeclarationsRS VersionSchema="1.0">
+  <Declarant>
+    <TypeIdentifiant>1</TypeIdentifiant>
+    <Identifiant>${mf}</Identifiant>
+    <CategorieContribuable>${c.categorie || 'PM'}</CategorieContribuable>
+  </Declarant>
+  <ReferenceDeclaration>
+    <ActeDepot>${acte}</ActeDepot>
+    <AnneeDepot>${y}</AnneeDepot>
+    <MoisDepot>${m}</MoisDepot>
+  </ReferenceDeclaration>${certs.length ? `
+  <AjouterCertificats>${certs.map(x => x.xml).join('')}
+  </AjouterCertificats>` : ''}
+</DeclarationsRS>
+`;
+  return { xml, certs, errs, name: `${mf || 'MF'}-${y}-${m}-${acte}.xml` };
+}
+function viewTej() {
+  const q = new URLSearchParams(location.hash.split('?')[1] || '');
+  const month = q.get('m') || today().slice(0, 7), acte = q.get('a') || '0';
+  const go = (m, a) => location.hash = `#/tej?m=${m}&a=${a}`;
+  const mIn = h('input', { class: 'inp', type: 'month', value: month, style: 'max-width:180px' }); mIn.onchange = () => go(mIn.value, acte);
+  const aIn = h('select', { class: 'inp', style: 'max-width:200px' }, h('option', { value: '0', selected: acte === '0' }, 'Déclaration initiale'), h('option', { value: '1', selected: acte === '1' }, 'Déclaration rectificative'));
+  aIn.onchange = () => go(month, aIn.value);
+  const R = tejXml(month, acte), bad = R.certs.filter(x => x.errs.length);
+  const tot = k => R.certs.reduce((s, x) => s + x[k], 0) / 1000;
+  const blocked = R.errs.length || bad.length || !R.certs.length;
+  return h('div', {}, head('Déclaration TEJ',
+    h('button', { class: 'btn', disabled: !R.certs.length, onclick: () => R.certs.forEach((x, i) => setTimeout(() => printRetenue(x.p), i * 400)) }, 'Imprimer les certificats'),
+    h('button', { class: 'btn pri', disabled: !!blocked, onclick: () => { download(R.name, R.xml, 'application/xml'); emit('tej.export', { month, acte, file: R.name, count: R.certs.length }); toast('Fichier ' + R.name + ' exporté'); } }, 'Exporter le XML')),
+    h('p', { class: 'muted' }, 'Fichier des certificats de retenue à la source à déposer sur la plateforme TEJ (tej.finances.gov.tn), au format XML version 1.0. Un fichier par mois de paiement.'),
+    h('div', { class: 'hrow' }, h('label', {}, 'Mois des paiements ', mIn), h('label', {}, ' Acte ', aIn), h('span', { class: 'muted' }, ' Fichier : ', h('b', {}, R.name))),
+    R.errs.map(e => h('div', { class: 'warn' }, e)),
+    bad.length ? h('div', { class: 'warn' }, `${bad.length} certificat(s) à compléter avant l'export : corrigez la fiche du fournisseur.`) : null,
+    h('div', { class: 'kpis' }, kpi('Certificats', String(R.certs.length)), kpi('Montant TTC', fmt(tot('ttc'))), kpi('Retenues', fmt(tot('rs'))), kpi('Net servi', fmt(tot('net')))),
+    R.certs.length ? h('div', { class: 'card' }, h('table', { class: 't' },
+      h('thead', {}, h('tr', {}, ['N°', 'Date', 'Fournisseur', 'Facture', 'Code', 'TTC', 'Taux', 'Retenue', 'État'].map((x, i) => h('th', { class: i >= 5 && i <= 7 ? 'num' : '' }, x)))),
+      h('tbody', {}, R.certs.map(x => h('tr', {},
+        h('td', {}, certRef(x.p)), h('td', {}, fdate(x.p.date)), h('td', {}, h('a', { href: '#/fournisseur/' + x.p.partyId }, x.sup.name || '?')),
+        h('td', {}, h('a', { href: '#/doc/' + x.p.docId }, x.d.number || '')), h('td', {}, x.code || '—'),
+        h('td', { class: 'num' }, fmt(x.ttc / 1000)), h('td', { class: 'num' }, x.p.retenueRate + ' %'), h('td', { class: 'num' }, fmt(x.rs / 1000)),
+        h('td', {}, x.errs.length ? h('span', { style: 'color:var(--err)' }, '⚠ ' + x.errs.join(' · ')) : h('span', { class: 'pill ok' }, 'Prêt'))))))) :
+      h('p', { class: 'muted' }, 'Aucun règlement fournisseur avec retenue à la source ce mois-ci.'));
+}
+
 /* ======================= Paramètres ======================= */
 function viewSettings() {
   const S = App.S, st = S.settings;
   const comp = buildForm([
     { k: 'name', label: 'Raison sociale', w: 2 }, { k: 'mf', label: 'Matricule fiscal' }, { k: 'rc', label: 'Registre de commerce' },
     { k: 'address', label: 'Adresse', w: 2 }, { k: 'city', label: 'Ville' }, { k: 'zip', label: 'Code postal' },
-    { k: 'phone', label: 'Téléphone' }, { k: 'email', label: 'E-mail' }, { k: 'rib', label: 'RIB', w: 2 }], S.company);
+    { k: 'phone', label: 'Téléphone' }, { k: 'email', label: 'E-mail' }, { k: 'rib', label: 'RIB', w: 2 },
+    { k: 'categorie', label: 'Catégorie (TEJ)', type: 'select', options: [['PM', 'Personne morale'], ['PP', 'Personne physique']] }], S.company);
   const tax = buildForm([
     { k: 'tvaRates', label: 'Taux de TVA (%)', def: st.tvaRates.join(', ') }, { k: 'timbre', label: 'Droit de timbre par facture', type: 'number' },
     { k: 'fodecRate', label: 'Taux FODEC (%)', type: 'number' }, { k: '_sp', label: '', type: 'hidden' },
@@ -1086,7 +1233,10 @@ function viewSettings() {
   const retBody = h('tbody');
   const drawRets = () => retBody.replaceChildren(...rets.map((r, i) => {
     const cell = (k, cls) => { const el = h('input', { class: 'inp ' + (cls || ''), value: r[k] }); el.addEventListener('input', () => { r[k] = cls ? num(el.value) : el.value; App.dirty = true; }); return h('td', {}, el); };
-    return h('tr', {}, cell('label'), cell('rate', 'num'), cell('min', 'num'), h('td', {}, h('button', { class: 'btn sm', onclick: () => { rets.splice(i, 1); drawRets(); } }, '×')));
+    if (!r.code) r.code = guessTejCode(r);
+    const code = h('select', { class: 'inp' }, h('option', { value: '' }, '—'), TEJ_CODES.map(([c, l]) => h('option', { value: c, selected: c === r.code }, c + ' · ' + l)));
+    code.addEventListener('change', () => { r.code = code.value; App.dirty = true; });
+    return h('tr', {}, cell('label'), cell('rate', 'num'), cell('min', 'num'), h('td', {}, code), h('td', {}, h('button', { class: 'btn sm', onclick: () => { rets.splice(i, 1); drawRets(); } }, '×')));
   }));
   drawRets();
   const saveAll = async () => {
@@ -1135,8 +1285,8 @@ function viewSettings() {
       h('p', { class: 'muted' }, 'Droit de timbre : 1,000 DT en général. Vérifiez les taux avec votre comptable à chaque loi de finances.')),
     h('h3', {}, 'Numérotation (préfixes)'), h('div', { class: 'card' }, pref.el, h('p', { class: 'muted' }, 'Format : PRÉFIXE-ANNÉE-0001, une série par type de document et par année.')),
     h('h3', {}, 'Retenues à la source proposées au règlement fournisseur'), h('div', { class: 'card' },
-      h('table', { class: 't' }, h('thead', {}, h('tr', {}, h('th', {}, 'Libellé'), h('th', { class: 'num' }, 'Taux %'), h('th', { class: 'num' }, 'À partir de (TTC)'), h('th', {}))), retBody),
-      h('button', { class: 'btn sm', style: 'margin-top:8px', onclick: () => { rets.push({ label: '', rate: 0, min: 0 }); drawRets(); } }, '+ Retenue')),
+      h('table', { class: 't' }, h('thead', {}, h('tr', {}, h('th', {}, 'Libellé'), h('th', { class: 'num' }, 'Taux %'), h('th', { class: 'num' }, 'À partir de (TTC)'), h('th', {}, 'Code TEJ'), h('th', {}))), retBody),
+      h('button', { class: 'btn sm', style: 'margin-top:8px', onclick: () => { rets.push({ label: '', rate: 0, min: 0, code: '' }); drawRets(); } }, '+ Retenue')),
     h('h3', {}, 'Utilisateurs'), h('div', { class: 'card' },
       h('table', { class: 't' }, h('tbody', {}, users.map(u => h('tr', {}, h('td', {}, u.name), h('td', {}, u.role === 'admin' ? 'Administrateur' : 'Utilisateur'), h('td', {}, u.active === false ? 'Désactivé' : 'Actif'),
         h('td', { class: 'num' }, isAdmin && u.id !== App.user.id && h('button', { class: 'btn sm', onclick: async () => { await emit('user.upsert', { id: u.id, active: u.active === false }); render(); } }, u.active === false ? 'Activer' : 'Désactiver')))))),
@@ -1158,7 +1308,7 @@ const EV_LABEL = {
   'company.set': 'Société', 'settings.set': 'Paramètres', 'user.upsert': 'Utilisateur', 'client.upsert': 'Client', 'client.delete': 'Client supprimé',
   'supplier.upsert': 'Fournisseur', 'supplier.delete': 'Fournisseur supprimé',
   'article.upsert': 'Article', 'article.delete': 'Article supprimé', 'doc.save': 'Document enregistré', 'doc.validate': 'Document validé',
-  'doc.convert': 'Document transformé', 'doc.delete': 'Brouillon supprimé', 'payment.add': 'Règlement', 'payment.delete': 'Règlement supprimé',
+  'doc.convert': 'Document transformé', 'doc.delete': 'Brouillon supprimé', 'payment.add': 'Règlement', 'payment.delete': 'Règlement supprimé', 'tej.export': 'Export TEJ',
 };
 function viewAudit() {
   const S = App.S, rows = [...App.events].reverse();

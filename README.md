@@ -28,6 +28,17 @@ Sur iPhone/iPad (Safari), le mode « Ce navigateur » fonctionne, pas le mode do
 - Sauvegarde : export JSON de tous les événements ; la restauration fusionne sans doublon.
 
 ## Fonctions
+### v0.3
+Déclaration TEJ (Achats > Déclaration TEJ) : fichier XML des certificats de retenue à la source, schéma officiel
+TEJDeclarationRS v1.0 (jibaya.tn), un fichier par mois de paiement, nommé MF-AAAA-MM-acte.xml, acte initial ou rectificatif.
+Montants en millimes, codes d'opération TEJ par type de retenue (Paramètres > Retenues), contrôle avant export
+(matricule fiscal 7 chiffres + lettre, e-mail, adresse, CIN/passeport avec date de naissance) qui bloque l'export
+tant qu'une fiche est incomplète. Fiche fournisseur : type d'identifiant, catégorie PM/PP, résident, activité.
+Certificats numérotés 0001/AAAA (même numéro sur le papier et dans le XML), impression groupée du mois.
+Testé : le XML généré passe la validation XSD 1.1 sans erreur (le fichier officiel TEJISOPaysDevises.xsd contient une
+balise en trop ligne 1580, corrigée localement pour le test seulement).
+Note : MontantHT = TTC − TVA (le timbre éventuel reste dans le HT déclaré).
+
 ### v0.2
 Bons de livraison (sortie de stock), facturation de plusieurs BL en une facture, avoirs clients (avec ou sans retour en stock),
 achats : bons de commande, réceptions (entrée en stock), factures et avoirs fournisseurs, fournisseurs,
@@ -46,7 +57,7 @@ tableau de bord, journal d'audit, export CSV, recherche Ctrl+K, raccourcis F2/F3
 - Les numéros sont attribués par année et par préfixe.
 
 ## Prochaines étapes proposées
-1. Export XML TEJ des retenues, commandes clients
+1. Commandes clients (voir GAP.md pour la liste complète comparée à la référence)
 3. Stock multi-dépôts, mouvements, inventaires, CMUP
 4. Trésorerie : caisses, banques, chèques et traites
 5. Facture électronique TEIF (El Fatoora), comptabilité, paie CNSS/IRPP
