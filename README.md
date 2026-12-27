@@ -1,4 +1,4 @@
-# BelloGes v0.1 — gestion commerciale hors ligne
+# BelloGes v0.4 — gestion commerciale hors ligne
 
 PWA en JavaScript pur (aucun framework, aucune dépendance, aucun serveur de données).
 Même principe que GestPro : vos données restent dans un dossier que vous choisissez.
@@ -28,6 +28,30 @@ Sur iPhone/iPad (Safari), le mode « Ce navigateur » fonctionne, pas le mode do
 - Sauvegarde : export JSON de tous les événements ; la restauration fusionne sans doublon.
 
 ## Fonctions
+### v0.4
+- **Numérotation par poste** (Paramètres > Numérotation) : format à jetons par type de document — {P} préfixe, {S} série du poste,
+  {AAAA}/{AA} année, {MM} mois, {N} compteur — nombre de chiffres, remise à zéro (année / mois / jamais), n° de départ (pour
+  continuer la numérotation d'un autre logiciel), aperçu du prochain numéro. Format par défaut `{P}-{S}-{AAAA}-{N}`
+  (ex. FAC-A-2026-0001). Chaque poste reçoit une série unique (A, B, C…) à sa première validation, enregistrée par un
+  événement `device.series` que tous les postes voient ; modifiable dans Paramètres > Données, postes et sauvegarde.
+  Les documents déjà numérotés (FAC-2026-0001…) gardent leur numéro. L'alerte « Numéros en double » reste en filet de sécurité.
+- **Règlements répartis sur plusieurs factures** : « + Règlement » depuis la fiche client/fournisseur, la liste des clients/
+  fournisseurs ou la liste des règlements (Alt+R). Choix du tiers, factures ouvertes affichées de la plus ancienne à la plus
+  récente, imputation automatique modifiable par facture, excédent conservé en avance sur le compte. Modes : espèces, chèque,
+  virement, traite, carte, autre ; banque émettrice ; reçu (ou avis de règlement côté fournisseur) imprimable, numéroté
+  REC-série-année-N. Côté fournisseur, une retenue à la source par facture imputée (proposée selon le seuil) : un certificat et
+  une ligne TEJ par facture. Le règlement d'une seule facture depuis la facture fonctionne comme avant.
+- **Commandes clients** (préfixe CMD) : devis → commande → BL / facture, sans mouvement de stock.
+- **Échéance** sur les factures (auto = date + délai du tiers, modifiable), **référence client** sur les documents de vente ;
+  colonnes Échéance, Reste et Paiement (Payée / Partielle / Impayée / Échue) dans les listes de factures.
+- **Dupliquer** un document (nouveau brouillon) ; **annuler un document validé** (événement `doc.cancel` avec motif) : le numéro
+  est conservé, le document est marqué « Annulé » (aussi à l'impression), le stock est remis (mouvement inverse visible), le solde
+  n'est plus impacté, le document d'origine redevient transformable. Annulation refusée tant qu'un règlement ou un avoir validé y est lié.
+- **Fiche tiers** : remise habituelle appliquée aux nouvelles lignes, réf. et validité de l'attestation d'exonération (imprimées),
+  liste des règlements ; **archiver** clients, fournisseurs et articles (masqués des listes de choix, case « Afficher les archivés »).
+- Nouveaux événements : `device.series`, `doc.cancel` ; `payment.add` accepte `allocs` (répartition). Les journaux v0.3 se
+  rejouent à l'identique (règlement à facture unique `docId`, mêmes numéros de certificats TEJ).
+
 ### v0.3
 Déclaration TEJ (Achats > Déclaration TEJ) : fichier XML des certificats de retenue à la source, schéma officiel
 TEJDeclarationRS v1.0 (jibaya.tn), un fichier par mois de paiement, nommé MF-AAAA-MM-acte.xml, acte initial ou rectificatif.
@@ -53,11 +77,18 @@ montant en lettres, impression / PDF, règlements (espèces, chèque, virement, 
 tableau de bord, journal d'audit, export CSV, recherche Ctrl+K, raccourcis F2/F3/F8/F9/Ctrl+S/Ctrl+Entrée/Ctrl+P, FR/AR (RTL).
 
 ## Limites connues
-- Deux postes qui valident une facture exactement en même temps peuvent obtenir le même numéro : l'app l'affiche en rouge.
-- Les numéros sont attribués par année et par préfixe.
+- Numérotation : deux postes qui n'ont jamais été synchronisés et qui valident pour la première fois au même moment peuvent
+  réclamer la même série. Le premier dans le journal la garde, l'autre reçoit une nouvelle série à sa validation suivante ;
+  ses premiers numéros peuvent être en double (l'app les affiche en rouge). Un format sans {S} réintroduit le risque de doublon.
+- Passage de v0.3 à v0.4 : le format par défaut ajoute la série (FAC-2026-0005 puis FAC-A-2026-0001). Pour garder l'ancienne
+  suite sur un poste unique, mettez le format `{P}-{AAAA}-{N}` dans Paramètres > Numérotation.
+- Le n° de reçu est fixé à la création (un reçu supprimé laisse un trou). Le n° de certificat de retenue suit l'ordre des
+  paiements de l'année (comme en v0.3) : supprimer un règlement avec retenue décale les numéros suivants.
+- La retenue à la source se calcule sur le TTC total de la facture, au premier règlement qui la porte.
+- Pas encore : retenue subie côté client, tarifs par client, caisses/banques et portefeuille de chèques (v0.6).
 
 ## Prochaines étapes proposées
-1. Commandes clients (voir GAP.md pour la liste complète comparée à la référence)
+1. Voir GAP.md pour la liste complète comparée à la référence
 3. Stock multi-dépôts, mouvements, inventaires, CMUP
 4. Trésorerie : caisses, banques, chèques et traites
 5. Facture électronique TEIF (El Fatoora), comptabilité, paie CNSS/IRPP

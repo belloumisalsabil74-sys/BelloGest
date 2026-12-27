@@ -1,4 +1,4 @@
-/* BelloGes v0.1 — gestion commerciale hors ligne (PWA, JavaScript sans framework)
+/* BelloGes v0.4 — gestion commerciale hors ligne (PWA, JavaScript sans framework)
  * Données : journal d'événements append-only, un fichier .jsonl par poste,
  * dans un dossier choisi (local ou Google Drive) ou dans le stockage du navigateur.
  * L'état de l'application = rejeu de tous les journaux fusionnés.
@@ -95,6 +95,12 @@ Object.assign(AR, {
   'Factures fournisseurs': 'فواتير المزودين', 'Avoirs fournisseurs': 'فواتير تعديلية للمزودين', 'Règlements fournisseurs': 'تسديدات المزودين', 'Fournisseurs': 'المزودون',
   'Fournisseur': 'المزود', 'Nouveau fournisseur': 'مزود جديد', 'Mouvements de stock': 'حركات المخزون', 'Facturé': 'مفوتر',
 });
+Object.assign(AR, {
+  'Commandes clients': 'طلبيات الحرفاء', 'Commande client': 'طلبية حريف', 'Déclaration TEJ': 'تصريح الخصم من المورد TEJ', 'Annulé': 'ملغاة',
+  'Échue': 'حلّ أجلها', 'Partielle': 'خالصة جزئيا', 'Impayée': 'غير خالصة', 'Paiement': 'الخلاص', 'Échéance': 'تاريخ الاستحقاق',
+  'Dupliquer': 'نسخ', 'Annuler le document': 'إلغاء الوثيقة', 'Reçu': 'وصل خلاص', 'Afficher les archivés': 'إظهار المؤرشف', 'Archivé': 'مؤرشف',
+  'Nouveau règlement': 'تسديد جديد', 'Numérotation': 'الترقيم', 'Série du poste': 'سلسلة المركز',
+});
 let LANG = localStorage.getItem('bg-lang') || 'fr';
 const t = s => (LANG === 'ar' && AR[s]) || s;
 function setLang(l) { LANG = l; localStorage.setItem('bg-lang', l); document.documentElement.lang = l; document.documentElement.dir = l === 'ar' ? 'rtl' : 'ltr'; render(); }
@@ -173,7 +179,8 @@ const FS_OK = 'showDirectoryPicker' in window;
 /* ======================= Moteur d'événements ======================= */
 // Types de documents : côté vente ou achat, effet sur le stock (+1 entrée, -1 sortie), sur le solde du tiers, conversions possibles.
 const KINDS = {
-  devis: { label: 'Devis', plural: 'Devis', side: 'vente', prefix: 'DEV', stock: 0, conv: ['bl', 'facture'] },
+  devis: { label: 'Devis', plural: 'Devis', side: 'vente', prefix: 'DEV', stock: 0, conv: ['cmd', 'bl', 'facture'] },
+  cmd: { label: 'Commande client', plural: 'Commandes clients', side: 'vente', prefix: 'CMD', stock: 0, conv: ['bl', 'facture'] },
   bl: { label: 'Bon de livraison', plural: 'Bons de livraison', side: 'vente', prefix: 'BL', stock: -1, conv: ['facture'] },
   facture: { label: 'Facture', plural: 'Factures', side: 'vente', prefix: 'FAC', stock: -1, conv: ['avoir'], balance: 1, timbre: true, pay: true },
   avoir: { label: 'Avoir', plural: 'Avoirs', side: 'vente', prefix: 'AV', stock: 1, retour: true, balance: -1 },
@@ -222,7 +229,11 @@ function guessTejCode(r) {
 const DEFAULT_SETTINGS = {
   tvaRates: [19, 13, 7, 0], timbre: 1, fodecRate: 1, fodecDefault: false, blockNegativeStock: false,
   prefixes: Object.fromEntries(Object.entries(KINDS).map(([k, v]) => [k, v.prefix])), footer: '', notes: '', retenues: DEFAULT_RETENUES,
+  numbering: {},
 };
+// Numérotation : jetons {P} préfixe, {S} série du poste, {AAAA} {AA} année, {MM} mois, {N} compteur
+const DEFAULT_NUMBERING = { format: '{P}-{S}-{AAAA}-{N}', digits: 4, reset: 'year', start: 1 };
+const numCfg = kind => ({ ...DEFAULT_NUMBERING, ...((App.S.settings.numbering || {})[kind] || {}) });
 const App = { store: null, events: [], ids: new Set(), seq: 0, S: null, user: null, dirty: false, onSave: null, onValidate: null, onPrint: null };
 
 function sortEv(a, b) { return a.t < b.t ? -1 : a.t > b.t ? 1 : a.d < b.d ? -1 : a.d > b.d ? 1 : a.s - b.s; }
@@ -242,13 +253,21 @@ async function emit(type, p) {
   ingest([e]);
   return e;
 }
-function emptyState() { return { company: null, settings: structuredClone(DEFAULT_SETTINGS), users: {}, clients: {}, suppliers: {}, articles: {}, docs: {}, payments: {}, conflicts: [], moves: [] }; }
+function emptyState() { return { company: null, settings: structuredClone(DEFAULT_SETTINGS), users: {}, clients: {}, suppliers: {}, articles: {}, docs: {}, payments: {}, conflicts: [], moves: [], devices: {}, seriesOwner: {} }; }
 
 function apply(S, e) {
   const p = e.p || {};
   switch (e.type) {
     case 'company.set': S.company = { ...(S.company || {}), ...p }; break;
-    case 'settings.set': S.settings = { ...S.settings, ...p, prefixes: { ...S.settings.prefixes, ...(p.prefixes || {}) } }; break;
+    case 'settings.set': S.settings = { ...S.settings, ...p, prefixes: { ...S.settings.prefixes, ...(p.prefixes || {}) }, numbering: { ...(S.settings.numbering || {}), ...(p.numbering || {}) } }; break;
+    case 'device.series': { // série de numérotation d'un poste ; la première réclamation (ordre du journal) gagne
+      const old = S.devices[p.device];
+      if (old && S.seriesOwner[old.series] === p.device) delete S.seriesOwner[old.series];
+      const owner = S.seriesOwner[p.series], conflict = !!owner && owner !== p.device;
+      S.devices[p.device] = { ...(old || {}), series: p.series, name: p.name || old?.name || '', conflict };
+      if (!conflict) S.seriesOwner[p.series] = p.device;
+      break;
+    }
     case 'user.upsert': S.users[p.id] = { ...(S.users[p.id] || {}), ...p }; break;
     case 'client.upsert': S.clients[p.id] = { ...(S.clients[p.id] || {}), ...p, updatedAt: e.t }; break;
     case 'client.delete': delete S.clients[p.id]; break;
@@ -270,10 +289,14 @@ function apply(S, e) {
     }
     case 'doc.convert': { const d = S.docs[p.id]; if (d && d.status !== 'draft') { d.status = 'converted'; d.convertedTo = p.to; } break; }
     case 'doc.delete': { const d = S.docs[p.id]; if (d && d.status === 'draft') delete S.docs[p.id]; break; }
+    case 'doc.cancel': { const d = S.docs[p.id]; if (d && d.status === 'validated') Object.assign(d, { status: 'cancelled', cancelledAt: e.t, cancelReason: p.reason || '', cancelledBy: e.u }); break; }
     case 'payment.add': S.payments[p.id] = { ...p, createdAt: e.t }; break;
     case 'payment.delete': delete S.payments[p.id]; break;
   }
 }
+// Un règlement v0.3 vise une seule facture (docId) ; depuis v0.4 il peut être réparti (allocs)
+const allocsOf = p => p.allocs || (p.docId ? [{ docId: p.docId, amount: num(p.amount), retenue: num(p.retenue), retenueRate: p.retenueRate, retenueLabel: p.retenueLabel, retenueBase: p.retenueBase, retenueCode: p.retenueCode }] : []);
+const isLive = d => d.status === 'validated' || d.status === 'converted';
 function replay(evs) {
   const S = emptyState();
   for (const e of evs) { try { apply(S, e); } catch (err) { console.warn('événement ignoré', e, err); } }
@@ -281,10 +304,20 @@ function replay(evs) {
   for (const c of [...Object.values(S.clients), ...Object.values(S.suppliers)]) { c.solde = num(c.soldeInitial); c.ca = 0; }
   const seen = {};
   const docs = Object.values(S.docs).filter(d => KINDS[d.kind]).sort((a, b) => (a.date || '').localeCompare(b.date || '') || (a.validatedAt || '').localeCompare(b.validatedAt || ''));
+  // un document annulé libère le document d'origine (il peut être retransformé)
+  for (const d of docs) if (d.status === 'converted' && d.convertedTo && (!S.docs[d.convertedTo] || S.docs[d.convertedTo].status === 'cancelled')) { d.status = 'validated'; d.convertedTo = undefined; }
   for (const d of docs) {
     const K = KINDS[d.kind];
     d.totals = d.frozen || computeTotals(d, S.settings); d.paid = 0;
     if (d.status === 'draft') continue;
+    if (d.number) { const k = d.kind + ':' + d.number; if (seen[k]) S.conflicts.push(d.number); seen[k] = 1; }
+    if (d.status === 'cancelled') { // aucun effet sur le solde ; le stock est sorti puis remis (trace visible)
+      if (K.stock && !d.noStock && (!K.retour || d.retour)) for (const l of d.lines || []) {
+        const a = S.articles[l.articleId];
+        if (a && a.stocked) { const q = K.stock * num(l.qty); S.moves.push({ date: d.date, docId: d.id, articleId: a.id, qty: q }, { date: (d.cancelledAt || '').slice(0, 10), docId: d.id, articleId: a.id, qty: -q, cancel: true }); }
+      }
+      continue;
+    }
     const party = S[PARTY[K.side].coll][partyOf(d)];
     if (K.balance && party) { party.solde += K.balance * d.totals.ttc; party.ca += K.balance * d.totals.htNet; }
     if (K.stock && !d.noStock && (!K.retour || d.retour)) {
@@ -293,17 +326,16 @@ function replay(evs) {
         if (a && a.stocked) { const q = K.stock * num(l.qty); a.stock = r3(a.stock + q); S.moves.push({ date: d.date, docId: d.id, articleId: a.id, qty: q }); }
       }
     }
-    if (d.number) { const k = d.kind + ':' + d.number; if (seen[k]) S.conflicts.push(d.number); seen[k] = 1; }
   }
   // un avoir lié à une facture diminue son reste à payer
   for (const d of docs) {
-    if (KINDS[d.kind].balance === -1 && d.status !== 'draft' && d.fromDoc && S.docs[d.fromDoc]) S.docs[d.fromDoc].paid = r3(S.docs[d.fromDoc].paid + d.totals.ttc);
+    if (KINDS[d.kind].balance === -1 && isLive(d) && d.fromDoc && S.docs[d.fromDoc]) S.docs[d.fromDoc].paid = r3(S.docs[d.fromDoc].paid + d.totals.ttc);
   }
   for (const p of Object.values(S.payments)) {
     const side = p.party === 'fournisseur' ? 'achat' : 'vente';
     const party = S[PARTY[side].coll][p.partyId || p.clientId], tot = num(p.amount) + num(p.retenue);
     if (party) party.solde = r3(party.solde - tot);
-    const d = S.docs[p.docId]; if (d) d.paid = r3(d.paid + tot);
+    for (const a of allocsOf(p)) { const d = S.docs[a.docId]; if (d) d.paid = r3(d.paid + num(a.amount) + num(a.retenue)); }
   }
   return S;
 }
@@ -326,17 +358,54 @@ function computeTotals(d, st) {
   const ttc = r3(htNet + fodec + tvaTotal + timbre);
   return { brut: r3(brut), remise: r3(brut - htNet), htNet: r3(htNet), fodec: r3(fodec), tva, tvaTotal: r3(tvaTotal), timbre: r3(timbre), ttc };
 }
-function nextNumber(kind, date) {
+// Série du poste : lettre unique (A, B, C…) réclamée par un événement à la première validation
+function seriesLabel(i) { const L = 'ABCDEFGHIJKLMNOPQRSTUVWXYZ'; return i < 26 ? L[i] : L[i % 26] + Math.floor(i / 26); }
+function mySeries() { const d = App.S.devices[DEVICE]; return d && !d.conflict ? d.series : ''; }
+function freeSeries() { const taken = App.S.seriesOwner; for (let i = 0; ; i++) { const s = seriesLabel(i); if (!taken[s] || taken[s] === DEVICE) return s; } }
+async function ensureSeries() {
+  const s = mySeries(); if (s) return s;
+  const ns = freeSeries();
+  await emit('device.series', { device: DEVICE, series: ns, name: DEVICE_NAME() });
+  return ns;
+}
+const reEsc = s => s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+function formatNumber(kind, date, n, series) {
+  const c = numCfg(kind), y = (date || today()).slice(0, 4), m = (date || today()).slice(5, 7);
   const prefix = (App.S.settings.prefixes || {})[kind] || KINDS[kind].prefix;
-  const y = (date || today()).slice(0, 4), base = `${prefix}-${y}-`;
+  return c.format.replace(/\{P\}/g, prefix).replace(/\{S\}/g, series ?? mySeries()).replace(/\{AAAA\}/g, y).replace(/\{AA\}/g, y.slice(2)).replace(/\{MM\}/g, m)
+    .replace(/\{N\}/g, n == null ? '{N}' : String(n).padStart(Math.max(1, num(c.digits) || 4), '0'));
+}
+function nextNumber(kind, date, series) {
+  date = date || today(); series = series ?? mySeries();
+  const c = numCfg(kind), y = date.slice(0, 4), ym = date.slice(0, 7);
+  const tpl = formatNumber(kind, date, null, series);
+  const re = new RegExp('^' + tpl.split('{N}').map(reEsc).join('(\\d+)') + '$');
   let max = 0;
-  for (const d of Object.values(App.S.docs)) if (d.kind === kind && d.number && d.number.startsWith(base)) max = Math.max(max, parseInt(d.number.slice(base.length)) || 0);
-  return base + String(max + 1).padStart(4, '0');
+  for (const d of Object.values(App.S.docs)) {
+    if (d.kind !== kind || !d.number) continue;
+    if (c.reset === 'year' && (d.date || '').slice(0, 4) !== y) continue;
+    if (c.reset === 'month' && (d.date || '').slice(0, 7) !== ym) continue;
+    const mm = d.number.match(re); if (mm) max = Math.max(max, parseInt(mm[1]) || 0);
+  }
+  return formatNumber(kind, date, Math.max(max + 1, Math.floor(num(c.start)) || 1), series);
+}
+function dueDate(d) {
+  if (d.echeance) return d.echeance;
+  const p = App.S[PARTY[KINDS[d.kind].side].coll][partyOf(d)]; if (!d.date) return '';
+  const x = new Date(d.date + 'T12:00:00'); x.setDate(x.getDate() + num(p?.delai)); return x.toISOString().slice(0, 10);
+}
+function payStatus(d) {
+  if (!KINDS[d.kind]?.pay || !isLive(d)) return null;
+  const reste = r3(d.totals.ttc - d.paid);
+  if (reste <= 0.0005) return ['paid', t('Payée')];
+  if (dueDate(d) < today()) return ['late', t('Échue')];
+  return d.paid > 0 ? ['part', t('Partielle')] : ['unpaid', t('Impayée')];
 }
 function docStatus(d) {
   const K = KINDS[d.kind];
   if (d.status === 'draft') return ['draft', t('Brouillon')];
-  if (d.status === 'converted') return ['converted', d.kind === 'bl' || d.kind === 'recep' ? t('Facturé') : d.kind === 'cmdf' ? 'Traité' : t('Converti')];
+  if (d.status === 'cancelled') return ['cancelled', t('Annulé')];
+  if (d.status === 'converted') return ['converted', d.kind === 'bl' || d.kind === 'recep' ? t('Facturé') : d.kind === 'cmdf' || d.kind === 'cmd' ? 'Traité' : t('Converti')];
   if (K.pay) {
     if (d.paid >= d.totals.ttc - 0.0005) return ['paid', t('Payée')];
     if (d.paid > 0) return ['validated', 'Partiellement payée'];
@@ -455,7 +524,7 @@ function screenLogin() {
 /* ======================= Mise en page ======================= */
 const NAV = [
   ['Accueil', [['#/dashboard', 'Tableau de bord']]],
-  ['Ventes', [['#/docs/devis', 'Devis'], ['#/docs/bl', 'Bons de livraison'], ['#/docs/facture', 'Factures'], ['#/docs/avoir', 'Avoirs'], ['#/reglements/client', 'Règlements clients'], ['#/clients', 'Clients']]],
+  ['Ventes', [['#/docs/devis', 'Devis'], ['#/docs/cmd', 'Commandes clients'], ['#/docs/bl', 'Bons de livraison'], ['#/docs/facture', 'Factures'], ['#/docs/avoir', 'Avoirs'], ['#/reglements/client', 'Règlements clients'], ['#/clients', 'Clients']]],
   ['Achats', [['#/docs/cmdf', 'Bons de commande'], ['#/docs/recep', 'Réceptions'], ['#/docs/factf', 'Factures fournisseurs'], ['#/docs/avoirf', 'Avoirs fournisseurs'], ['#/reglements/fournisseur', 'Règlements fournisseurs'], ['#/fournisseurs', 'Fournisseurs'], ['#/tej', 'Déclaration TEJ']]],
   ['Stock', [['#/articles', 'Articles'], ['#/stock', 'Mouvements de stock']]],
   ['Administration', [['#/settings', 'Paramètres'], ['#/audit', "Journal d'audit"]]],
@@ -498,7 +567,7 @@ function head(title, ...right) {
 /* ======================= Routeur ======================= */
 function render() {
   if (!App.S) return;
-  App.dirty = false; App.onSave = App.onValidate = App.onPrint = null;
+  App.dirty = false; App.onSave = App.onValidate = App.onPrint = App.onPay = null;
   if (!App.S.company) return screenSetup();
   if (!App.user) return screenLogin();
   const [, route, a, b] = (location.hash.split('?')[0] || '#/dashboard').split('/');
@@ -580,7 +649,7 @@ function modal(content, { onClose } = {}) {
 /* ======================= Tableau de bord ======================= */
 function viewDashboard() {
   const S = App.S, now = today(), ym = now.slice(0, 7), y = now.slice(0, 4);
-  const val = k => Object.values(S.docs).filter(d => d.kind === k && d.status !== 'draft');
+  const val = k => Object.values(S.docs).filter(d => d.kind === k && isLive(d));
   const net = (plus, minus, pred) => val(plus).filter(pred).reduce((s, d) => s + d.totals.htNet, 0) - val(minus).filter(pred).reduce((s, d) => s + d.totals.htNet, 0);
   const caOf = pred => net('facture', 'avoir', pred);
   const caMonth = caOf(d => d.date?.startsWith(ym)), caYear = caOf(d => d.date?.startsWith(y));
@@ -590,7 +659,7 @@ function viewDashboard() {
   const unpaid = val('facture').filter(d => d.paid < d.totals.ttc - 0.0005);
   const months = Array.from({ length: 12 }, (_, i) => caOf(d => d.date?.startsWith(`${y}-${String(i + 1).padStart(2, '0')}`)));
   const mx = Math.max(...months, 1);
-  const overdue = unpaid.filter(d => { const c = S.clients[partyOf(d)]; const due = new Date(d.date); due.setDate(due.getDate() + num(c?.delai)); return due.toISOString().slice(0, 10) < now; });
+  const overdue = unpaid.filter(d => dueDate(d) < now);
   const blOpen = val('bl').filter(d => d.status === 'validated');
   const supUnpaid = val('factf').filter(d => d.paid < d.totals.ttc - 0.0005);
   const top = {}; for (const d of val('facture').filter(d => d.date?.startsWith(y))) for (const l of d.lines) top[l.designation] = (top[l.designation] || 0) + lineHT(l);
@@ -621,9 +690,15 @@ function viewDashboard() {
 }
 const kpi = (l, v) => h('div', { class: 'card kpi' }, h('small', {}, l), h('b', {}, v));
 const SHORTCUTS = [['F2', 'Nouvelle facture'], ['F3', 'Nouveau devis'], ['F4', 'Nouveau bon de livraison'], ['F6', 'Nouvelle facture fournisseur'],
-['F8', 'Nouveau client'], ['F9', 'Nouvel article'], ['Ctrl K', 'Recherche rapide'],
+['F8', 'Nouveau client'], ['F9', 'Nouvel article'], ['Alt R', 'Règlement (facture, tiers ou liste des règlements)'], ['Ctrl K', 'Recherche rapide'],
 ['Entrée', 'Champ suivant'], ['Ctrl S', 'Enregistrer'], ['Ctrl Entrée', 'Valider le document'], ['Ctrl P', 'Imprimer'], ['F1', 'Tous les raccourcis'], ['Échap', 'Fermer']];
 function keysLegend() { return h('div', { class: 'keys' }, h('b', {}, t('Raccourcis clavier')), SHORTCUTS.map(([k, l]) => h('span', {}, h('kbd', {}, k), ' ', l))); }
+
+/* ======================= Archives (tiers et articles masqués des listes de choix) ======================= */
+let SHOW_ARCH = false;
+const archToggle = () => h('label', { class: 'chk muted', style: 'display:flex;gap:6px;align-items:center;font-size:13px' },
+  h('input', { type: 'checkbox', checked: SHOW_ARCH, onchange: e => { SHOW_ARCH = e.target.checked; render(); } }), t('Afficher les archivés'));
+const archFilter = rows => SHOW_ARCH ? rows : rows.filter(r => !r.archived);
 
 /* ======================= Tiers (clients, fournisseurs) ======================= */
 const PT = {
@@ -631,13 +706,13 @@ const PT = {
   fournisseur: { coll: 'suppliers', ev: 'supplier', label: 'Fournisseur', plural: 'Fournisseurs', list: '#/fournisseurs', route: 'fournisseur', prefix: 'F', side: 'achat', newLabel: 'Nouveau fournisseur', inv: 'factf' },
 };
 function viewParties(type) {
-  const P = PT[type], rows = Object.values(App.S[P.coll]).sort((a, b) => a.name.localeCompare(b.name));
-  return h('div', {}, head(t(P.plural), h('a', { class: 'btn pri', href: `#/${P.route}/new` }, '+ ' + t(P.newLabel))),
+  const P = PT[type], rows = archFilter(Object.values(App.S[P.coll])).sort((a, b) => a.name.localeCompare(b.name));
+  return h('div', {}, head(t(P.plural), h('button', { class: 'btn', onclick: () => partyPaymentModal(type) }, '+ ' + t('Nouveau règlement')), h('a', { class: 'btn pri', href: `#/${P.route}/new` }, '+ ' + t(P.newLabel))),
     listView({
-      csvName: P.coll, rows, onOpen: r => location.hash = `#/${P.route}/` + r.id, cols: [
+      csvName: P.coll, rows, filter: archToggle(), onOpen: r => location.hash = `#/${P.route}/` + r.id, cols: [
         { label: 'Code', get: r => r.code || '' }, { label: t('Nom'), get: r => r.name }, { label: t('Ville'), get: r => r.city || '' },
         { label: t('Téléphone'), get: r => r.phone || '' }, { label: t('Matricule fiscal'), get: r => r.mf || '' },
-        { label: t('Solde'), num: true, get: r => fmt(r.solde) }]
+        { label: t('Solde'), num: true, get: r => fmt(r.solde), cell: r => h('span', {}, fmt(r.solde), r.archived ? h('span', { class: 'badge', style: 'margin-inline-start:6px' }, t('Archivé')) : null) }]
     }));
 }
 const PARTY_FIELDS = type => [
@@ -646,7 +721,10 @@ const PARTY_FIELDS = type => [
   { k: 'email', label: 'E-mail' }, { k: 'delai', label: 'Délai de paiement (jours)', type: 'number', def: 0 },
   type === 'client' ? { k: 'plafond', label: 'Plafond de crédit', type: 'number', def: 0 } : { k: 'rib', label: 'RIB' },
   { k: 'soldeInitial', label: 'Solde initial', type: 'number', def: 0 },
+  { k: 'remiseDefaut', label: 'Remise habituelle % (nouvelles lignes)', type: 'number', def: 0 },
+  ...(type === 'client' ? [{ k: 'exoRef', label: 'Réf. attestation d\'exonération' }, { k: 'exoFin', label: 'Attestation valable jusqu\'au', type: 'date' }] : []),
   type === 'client' ? { k: 'exonere', label: 'Client exonéré de TVA', type: 'checkbox' } : { k: 'retenueDefaut', label: 'Soumis à la retenue à la source', type: 'checkbox', def: true },
+  { k: 'archived', label: 'Archivé (masqué des listes de choix)', type: 'checkbox' },
   ...(type === 'client' ? [] : [
     { k: 'idType', label: 'Identifiant fiscal (TEJ)', type: 'select', options: [['mf', 'Matricule fiscal'], ['cin', 'CIN'], ['passeport', 'Passeport'], ['sejour', 'Carte de séjour']] },
     { k: 'cin', label: 'N° CIN / passeport / carte' }, { k: 'dateNaissance', label: 'Date de naissance (sans MF)', type: 'date' },
@@ -665,24 +743,26 @@ function viewPartyForm(type, id) {
     if (isNew && !v.code) v.code = nextPartyCode(type);
     await emit(P.ev + '.upsert', { id: isNew ? uid() : id, ...v }); App.dirty = false; toast(P.label + ' enregistré'); location.hash = P.list;
   };
-  App.onSave = save;
+  App.onSave = save; if (!isNew) App.onPay = () => partyPaymentModal(type, id);
   const docs = isNew ? [] : Object.values(App.S.docs).filter(d => partyOf(d) === id && KINDS[d.kind].side === P.side).sort((a, b) => (b.date || '').localeCompare(a.date || ''));
   return h('div', {}, head(isNew ? t(P.newLabel) : c.name,
     !isNew && h('button', { class: 'btn dan', onclick: async () => { if (docs.length) return toast('Ce tiers a des documents : suppression impossible.'); if (confirm('Supprimer ?')) { await emit(P.ev + '.delete', { id }); location.hash = P.list; } } }, t('Supprimer')),
     !isNew && h('a', { class: 'btn', href: `#/doc/new/${P.inv}?party=${id}` }, '+ ' + KINDS[P.inv].label),
+    !isNew && h('button', { class: 'btn', onclick: () => partyPaymentModal(type, id) }, '+ Règlement'),
     h('button', { class: 'btn pri', onclick: save }, t('Enregistrer'))),
     h('div', { class: 'card' }, f.el),
     !isNew && h('div', { style: 'margin-top:16px' },
       h('div', { class: 'kpis' }, kpi(t('Solde'), fmt(c.solde)), kpi(type === 'client' ? 'CA HT' : 'Achats HT', fmt(c.ca))),
-      h('h3', {}, 'Historique'), docsTable(docs, P.side)));
+      h('h3', {}, 'Historique'), docsTable(docs, P.side),
+      h('h3', {}, 'Règlements'), paymentsTable(Object.values(App.S.payments).filter(p => (p.partyId || p.clientId) === id && (p.party || 'client') === type), type)));
 }
 
 /* ======================= Articles ======================= */
 function viewArticles() {
-  const rows = Object.values(App.S.articles).sort((a, b) => (a.ref || '').localeCompare(b.ref || ''));
+  const rows = archFilter(Object.values(App.S.articles)).sort((a, b) => (a.ref || '').localeCompare(b.ref || ''));
   return h('div', {}, head(t('Articles'), h('a', { class: 'btn pri', href: '#/article/new' }, '+ ' + t('Nouvel article'))),
     listView({
-      csvName: 'articles', rows, onOpen: r => location.hash = '#/article/' + r.id, cols: [
+      csvName: 'articles', rows, filter: archToggle(), onOpen: r => location.hash = '#/article/' + r.id, cols: [
         { label: t('Référence'), get: r => r.ref || '' }, { label: t('Désignation'), get: r => r.designation }, { label: 'Famille', get: r => r.famille || '' },
         { label: 'PU HT', num: true, get: r => fmt(r.pu) }, { label: 'TVA %', num: true, get: r => r.tva },
         { label: 'Stock', num: true, get: r => r.stocked ? String(r3(r.stock)) : '—' }]
@@ -697,6 +777,7 @@ function viewArticleForm(id) {
     { k: 'tva', label: 'TVA %', type: 'select', options: S.settings.tvaRates.map(r => [r, r + ' %']) },
     { k: 'stockInitial', label: 'Stock initial', type: 'number', def: 0 }, { k: 'stockMin', label: 'Stock minimum (alerte)', type: 'number', def: 0 },
     { k: 'fodec', label: 'Soumis au FODEC', type: 'checkbox' }, { k: 'stocked', label: 'Article stocké (sinon : service)', type: 'checkbox' },
+    { k: 'archived', label: 'Archivé (masqué des listes de choix)', type: 'checkbox' },
   ], a);
   const save = async () => {
     const v = f.values(); if (!v.designation) return toast('La désignation est obligatoire.');
@@ -719,22 +800,28 @@ function viewStock() {
     listView({
       csvName: 'mouvements-stock', rows, onOpen: r => location.hash = '#/doc/' + r.docId, cols: [
         { label: t('Date'), get: r => fdate(r.date) }, { label: 'Document', get: r => S.docs[r.docId]?.number || '' },
-        { label: 'Type', get: r => KINDS[S.docs[r.docId]?.kind]?.label || '' }, { label: 'Tiers', get: r => S.docs[r.docId] ? partyName(S.docs[r.docId]) : '' },
+        { label: 'Type', get: r => (r.cancel ? 'Annulation · ' : '') + (KINDS[S.docs[r.docId]?.kind]?.label || '') }, { label: 'Tiers', get: r => S.docs[r.docId] ? partyName(S.docs[r.docId]) : '' },
         { label: t('Référence'), get: r => S.articles[r.articleId]?.ref || '' }, { label: t('Désignation'), get: r => S.articles[r.articleId]?.designation || '' },
         { label: 'Entrée', num: true, get: r => r.qty > 0 ? String(r.qty) : '' }, { label: 'Sortie', num: true, get: r => r.qty < 0 ? String(-r.qty) : '' }]
     }));
 }
 
 /* ======================= Documents (ventes et achats) ======================= */
-function docsTable(docs, side) {
+// dans une liste avec colonne Paiement, le statut ne répète pas l'état du paiement
+const listStatus = (d, showPay) => showPay && KINDS[d.kind].pay && d.status === 'validated' ? ['validated', t('Validé')] : docStatus(d);
+function docsTable(docs, side, kind) {
   side = side || 'vente';
+  const showPay = kind ? !!KINDS[kind].pay : docs.some(d => KINDS[d.kind].pay);
   return listView({
     rows: docs, onOpen: r => location.hash = '#/doc/' + r.id, csvName: 'documents', cols: [
       { label: t('N°'), get: r => r.number || '(brouillon)' }, { label: 'Type', get: r => KINDS[r.kind].label },
       { label: t('Date'), get: r => fdate(r.date) }, { label: t(PARTY[side].label), get: r => partyName(r) },
       ...(side === 'achat' ? [{ label: 'Réf. fournisseur', get: r => r.refFournisseur || '' }] : []),
+      ...(showPay ? [{ label: t('Échéance'), get: r => KINDS[r.kind].pay ? fdate(dueDate(r)) : '' }] : []),
       { label: t('Total TTC'), num: true, get: r => fmt(r.totals.ttc) },
-      { label: t('Statut'), get: r => docStatus(r)[1], cell: r => { const [c, l] = docStatus(r); return h('span', { class: 'badge ' + c }, l); } }]
+      ...(showPay ? [{ label: 'Reste', num: true, get: r => KINDS[r.kind].pay && isLive(r) ? fmt(r.totals.ttc - r.paid) : '' }] : []),
+      { label: t('Statut'), get: r => listStatus(r, showPay)[1], cell: r => { const [c, l] = listStatus(r, showPay); return h('span', { class: 'badge ' + c }, l); } },
+      ...(showPay ? [{ label: t('Paiement'), get: r => (payStatus(r) || ['', ''])[1], cell: r => { const ps = payStatus(r); return ps ? h('span', { class: 'badge ' + ps[0] }, ps[1]) : ''; } }] : [])]
   });
 }
 function viewDocs(kind) {
@@ -743,7 +830,7 @@ function viewDocs(kind) {
   return h('div', {}, head(t(K.plural),
     (kind === 'bl' || kind === 'recep') && h('button', { class: 'btn', onclick: () => groupInvoice(kind) }, kind === 'bl' ? 'Facturer plusieurs BL' : 'Facturer plusieurs réceptions'),
     h('a', { class: 'btn pri', href: '#/doc/new/' + kind }, '+ ' + K.label)),
-    docsTable(docs, K.side));
+    docsTable(docs, K.side, kind));
 }
 
 // Crée un document à partir d'un ou plusieurs documents validés (devis → BL, BL → facture, facture → avoir…)
@@ -756,7 +843,7 @@ async function convertDocs(ids, toKind) {
     id: nid, kind: toKind, date: today(), [PARTY[T.side].key]: partyOf(first), lines: srcs.flatMap(s => structuredClone(s.lines || [])),
     remiseGlobale: srcs.length === 1 ? num(first.remiseGlobale) : 0, exonere: !!first.exonere, timbre: T.timbre ? S.settings.timbre : 0,
     notes: srcs.length > 1 ? 'Selon ' + srcs.map(s => s.number).join(', ') : (first.notes || ''), fromDoc: first.id, fromDocs: ids,
-    refFournisseur: first.refFournisseur || '', noStock: T.retour ? false : fromStock, retour: false,
+    refFournisseur: first.refFournisseur || '', refClient: first.refClient || '', noStock: T.retour ? false : fromStock, retour: false,
   };
   await emit('doc.save', p);
   if (!T.retour) for (const s of srcs) await emit('doc.convert', { id: s.id, to: nid });
@@ -796,22 +883,37 @@ function viewDocEditor(id, newKind) {
   const K = KINDS[doc.kind], side = K.side, P = PARTY[side], parties = S[P.coll];
   const ro = doc.status !== 'draft';
   const priceOf = a => side === 'achat' ? num(a.pa) : num(a.pu);
-  const blank = () => ({ articleId: '', designation: '', qty: 1, pu: 0, remise: 0, tva: S.settings.tvaRates[0], fodec: side === 'vente' && !!S.settings.fodecDefault });
+  const partyRemise = () => num(parties[partyOf(doc)]?.remiseDefaut);
+  const blank = () => ({ articleId: '', designation: '', qty: 1, pu: 0, remise: partyRemise(), tva: S.settings.tvaRates[0], fodec: side === 'vente' && !!S.settings.fodecDefault });
   if (!doc.lines.length && !ro) doc.lines.push(blank());
 
-  const artList = h('datalist', { id: 'art-list' }, Object.values(S.articles).map(a => h('option', { value: a.ref + ' — ' + a.designation })));
+  const artList = h('datalist', { id: 'art-list' }, Object.values(S.articles).filter(a => !a.archived).map(a => h('option', { value: a.ref + ' — ' + a.designation })));
   const findArt = v => { v = (v || '').trim().toLowerCase(); if (!v) return null; return Object.values(S.articles).find(a => (a.ref + ' — ' + a.designation).toLowerCase() === v || (a.ref || '').toLowerCase() === v || (a.barcode && a.barcode.toLowerCase() === v) || a.designation.toLowerCase() === v); };
-  const fillFromArt = (l, a) => { Object.assign(l, { articleId: a.id, designation: a.designation, pu: priceOf(a), tva: parties[partyOf(doc)]?.exonere ? 0 : num(a.tva), fodec: !!a.fodec }); };
+  const fillFromArt = (l, a) => { Object.assign(l, { articleId: a.id, designation: a.designation, pu: priceOf(a), tva: parties[partyOf(doc)]?.exonere ? 0 : num(a.tva), fodec: !!a.fodec, remise: num(l.remise) || partyRemise() }); };
 
   // En-tête
   const partySel = h('select', { class: 'inp', disabled: ro, autofocus: !ro && !partyOf(doc) },
-    h('option', { value: '' }, '—'), Object.values(parties).sort((a, b) => a.name.localeCompare(b.name)).map(c => h('option', { value: c.id, selected: c.id === partyOf(doc) }, c.name)));
+    h('option', { value: '' }, '—'), Object.values(parties).filter(c => !c.archived || c.id === partyOf(doc)).sort((a, b) => a.name.localeCompare(b.name)).map(c => h('option', { value: c.id, selected: c.id === partyOf(doc) }, c.name)));
   const dateInp = h('input', { class: 'inp', type: 'date', value: doc.date, disabled: ro });
   const exo = h('input', { type: 'checkbox', checked: !!doc.exonere, disabled: ro });
   const retour = h('input', { type: 'checkbox', checked: !!doc.retour, disabled: ro });
   const refF = h('input', { class: 'inp', value: doc.refFournisseur || '', disabled: ro, placeholder: K.pay ? 'N° de sa facture' : 'N° de son document' });
-  partySel.addEventListener('change', () => { doc[P.key] = partySel.value; if (parties[doc[P.key]]?.exonere) { exo.checked = doc.exonere = true; refreshTotals(); } });
-  dateInp.addEventListener('change', () => doc.date = dateInp.value);
+  // échéance = date + délai du tiers, tant qu'elle n'a pas été saisie à la main
+  const autoDue = () => { if (!doc.date) return ''; const x = new Date(doc.date + 'T12:00:00'); x.setDate(x.getDate() + num(parties[partyOf(doc)]?.delai)); return x.toISOString().slice(0, 10); };
+  let echManual = !!doc.echeance && doc.echeance !== autoDue();
+  if (K.pay && !ro && !doc.echeance && partyOf(doc)) doc.echeance = autoDue();
+  const echInp = h('input', { class: 'inp', type: 'date', value: doc.echeance || '', disabled: ro });
+  echInp.addEventListener('change', () => { doc.echeance = echInp.value; echManual = !!echInp.value; App.dirty = true; });
+  const updDue = () => { if (K.pay && !echManual) { doc.echeance = autoDue(); echInp.value = doc.echeance; } };
+  const refC = h('input', { class: 'inp', value: doc.refClient || '', disabled: ro, placeholder: 'Bon de commande du client…' });
+  refC.addEventListener('input', () => { doc.refClient = refC.value; });
+  partySel.addEventListener('change', () => {
+    doc[P.key] = partySel.value; const pp = parties[doc[P.key]];
+    if (pp?.exonere) { exo.checked = doc.exonere = true; }
+    for (const l of doc.lines) if (!l.designation && !l.articleId) l.remise = partyRemise();
+    redrawLines(); refreshTotals(); updDue();
+  });
+  dateInp.addEventListener('change', () => { doc.date = dateInp.value; updDue(); });
   exo.addEventListener('change', () => { doc.exonere = exo.checked; refreshTotals(); });
   retour.addEventListener('change', () => { doc.retour = retour.checked; App.dirty = true; });
   refF.addEventListener('input', () => { doc.refFournisseur = refF.value; });
@@ -877,6 +979,23 @@ function viewDocEditor(id, newKind) {
 
   // Actions
   const collect = () => { doc.lines = doc.lines.filter(l => l.designation || l.articleId); const { _new, totals, paid, ...rest } = doc; return rest; };
+  const duplicate = async () => {
+    if (!ro && App.dirty) await save(true);
+    const src = App.S.docs[doc.id] || doc, nid = uid();
+    await emit('doc.save', { id: nid, kind: src.kind, date: today(), [P.key]: partyOf(src), lines: structuredClone(src.lines || []), remiseGlobale: num(src.remiseGlobale),
+      exonere: !!src.exonere, timbre: K.timbre ? S.settings.timbre : 0, notes: src.notes || '', refClient: '', refFournisseur: '' });
+    App.dirty = false; toast('Copie créée (brouillon)'); location.hash = '#/doc/' + nid;
+  };
+  const cancelDoc = async () => {
+    const cur = App.S.docs[doc.id];
+    if (Object.values(App.S.payments).some(p => allocsOf(p).some(a => a.docId === doc.id))) return toast('Supprimez d\'abord les règlements de ce document.');
+    if (Object.values(App.S.docs).some(a => a.fromDoc === doc.id && KINDS[a.kind].retour && isLive(a))) return toast('Un avoir validé est lié à ce document : annulez-le d\'abord.');
+    const reason = prompt(`Annuler ${K.label.toLowerCase()} ${cur.number} ? Le numéro est conservé, le document est marqué « Annulé » et ses effets (stock, solde) sont retirés.\n\nMotif de l'annulation :`);
+    if (reason == null) return;
+    if (!reason.trim()) return toast('Indiquez un motif.');
+    await emit('doc.cancel', { id: doc.id, number: cur.number, reason: reason.trim() });
+    toast(cur.number + ' annulé'); render();
+  };
   const check = (forValidate) => {
     if (!partyOf(doc) && (K.pay || forValidate)) { toast('Choisissez un ' + P.label.toLowerCase() + '.'); partySel.focus(); return false; }
     if (forValidate && !doc.lines.some(l => l.designation)) { toast('Ajoutez au moins une ligne.'); return false; }
@@ -893,7 +1012,8 @@ function viewDocEditor(id, newKind) {
   };
   const doValidate = async () => {
     if (!(await save(true))) return false;
-    await emit('doc.validate', { id: doc.id, number: nextNumber(doc.kind, doc.date), totals: computeTotals(App.S.docs[doc.id], App.S.settings) });
+    const series = await ensureSeries();
+    await emit('doc.validate', { id: doc.id, number: nextNumber(doc.kind, doc.date, series), totals: computeTotals(App.S.docs[doc.id], App.S.settings) });
     return true;
   };
   const validate = async () => {
@@ -908,15 +1028,18 @@ function viewDocEditor(id, newKind) {
   };
   const print = async () => { if (!ro && App.dirty) await save(true); printDoc(App.S.docs[doc.id] || { ...doc, totals: computeTotals(doc, S.settings) }); };
   App.onSave = () => save(); App.onValidate = validate; App.onPrint = print;
+  if (K.pay && isLive(doc)) App.onPay = () => partyPaymentModal(P.type, partyOf(doc), doc.id);
 
   const editor = h('div', {},
     h('div', { class: 'card' }, h('div', { class: 'form' },
       h('label', { class: 'w2' }, t(P.label) + (K.pay ? ' *' : ''), h('div', { style: 'display:flex;gap:6px' }, partySel, !ro && h('button', { class: 'btn', title: t(PT[P.type].newLabel), onclick: () => quickParty(P.type) }, '+'))),
       h('label', {}, t('Date'), dateInp),
-      side === 'achat' ? h('label', {}, 'Référence fournisseur', refF) : h('label', { class: 'chk', style: 'grid-column:auto' }, exo, 'Exonération / suspension de TVA'),
-      side === 'achat' && h('label', { class: 'chk' }, exo, 'Achat en suspension de TVA'),
+      side === 'achat' ? h('label', {}, 'Référence fournisseur', refF) : h('label', {}, 'Référence client', refC),
+      K.pay ? h('label', {}, t('Échéance'), echInp) : null,
+      h('label', { class: 'chk' }, exo, side === 'achat' ? 'Achat en suspension de TVA' : 'Exonération / suspension de TVA'),
       K.retour && h('label', { class: 'chk' }, retour, side === 'vente' ? 'Retour de marchandise : remettre les articles en stock' : 'Retour au fournisseur : sortir les articles du stock'),
-      doc.noStock && h('p', { class: 'muted w4', style: 'margin:0' }, 'Le stock a déjà été mouvementé par le document d\'origine.'))),
+      doc.noStock && h('p', { class: 'muted w4', style: 'margin:0' }, 'Le stock a déjà été mouvementé par le document d\'origine.'),
+      side === 'vente' && doc.exonere && parties[partyOf(doc)]?.exoRef && h('p', { class: 'muted w4', style: 'margin:0' }, 'Attestation d\'exonération : ' + parties[partyOf(doc)].exoRef))),
     scan,
     h('div', { class: 'card', style: 'padding:6px' }, h('table', { class: 't lines' },
       h('thead', {}, h('tr', {}, ['Article', t('Désignation'), 'Qté', 'P.U. HT', 'Remise %', 'TVA %', 'FODEC', t('Total HT'), ''].map((x, i) => h('th', { class: [2, 3, 4, 7].includes(i) ? 'num' : '' }, x)))), tbody),
@@ -929,7 +1052,7 @@ function viewDocEditor(id, newKind) {
           h('label', { class: 'w4' }, 'Notes imprimées', notes)),
         words),
       totBox),
-    K.pay && ro ? paymentsBlock(doc) : null);
+    K.pay && ro && doc.status !== 'cancelled' ? paymentsBlock(doc) : null);
 
   // Entrée = champ suivant ; dernière cellule => nouvelle ligne
   editor.addEventListener('keydown', e => {
@@ -948,16 +1071,21 @@ function viewDocEditor(id, newKind) {
   const title = doc.number ? K.label + ' ' + doc.number : (doc._new ? K.label + ' · nouveau' : K.label + ' (brouillon)');
   const srcLinks = (doc.fromDocs || (doc.fromDoc ? [doc.fromDoc] : [])).map(i => S.docs[i]).filter(Boolean);
   const avoirs = Object.values(S.docs).filter(a => a.fromDoc === doc.id && KINDS[a.kind].retour);
-  const convs = (K.conv || []).filter(tk => KINDS[tk].retour ? ro && doc.status !== 'draft' : doc.status !== 'converted');
+  const convs = doc.status === 'cancelled' ? [] : (K.conv || []).filter(tk => KINDS[tk].retour ? ro && doc.status !== 'draft' : doc.status !== 'converted');
+  const canCancel = doc.status === 'validated';
   return h('div', {}, head(title, h('span', { class: 'badge ' + sc }, sl),
     srcLinks.map(s => h('a', { class: 'btn sm', href: '#/doc/' + s.id }, '↩ ' + s.number)),
     doc.convertedTo && S.docs[doc.convertedTo] && h('a', { class: 'btn sm', href: '#/doc/' + doc.convertedTo }, '→ ' + (S.docs[doc.convertedTo].number || KINDS[S.docs[doc.convertedTo].kind].label)),
     avoirs.map(a => h('a', { class: 'btn sm', href: '#/doc/' + a.id }, '→ ' + (a.number || 'Avoir brouillon'))),
     !ro && !doc._new && h('button', { class: 'btn dan', onclick: async () => { if (confirm('Supprimer ce brouillon ?')) { await emit('doc.delete', { id: doc.id }); App.dirty = false; location.hash = '#/docs/' + doc.kind; } } }, t('Supprimer')),
     h('button', { class: 'btn', onclick: print }, t('Imprimer / PDF')),
+    !doc._new && h('button', { class: 'btn', onclick: duplicate, title: 'Créer un brouillon identique' }, t('Dupliquer')),
+    canCancel && h('button', { class: 'btn dan', onclick: cancelDoc }, t('Annuler le document')),
     convs.map(tk => h('button', { class: 'btn', onclick: () => convert(tk) }, (KINDS[tk].retour ? 'Créer un ' : '→ ') + KINDS[tk].label.toLowerCase())),
     !ro && h('button', { class: 'btn', onclick: () => save() }, t('Enregistrer')),
-    !ro && h('button', { class: 'btn pri', onclick: validate }, t('Valider'))), editor);
+    !ro && h('button', { class: 'btn pri', onclick: validate }, t('Valider'))),
+    doc.status === 'cancelled' && h('div', { class: 'warn' }, `Document annulé le ${fdt(doc.cancelledAt)}${App.S.users[doc.cancelledBy] ? ' par ' + App.S.users[doc.cancelledBy].name : ''} · motif : ${doc.cancelReason || '—'}. Il n'a plus d'effet sur le stock ni sur le solde.`),
+    editor);
 }
 function quickParty(type) {
   const P = PT[type], f = buildForm(PARTY_FIELDS(type).slice(0, 6), {});
@@ -974,38 +1102,73 @@ function quickParty(type) {
 }
 
 /* ======================= Règlements et retenues à la source ======================= */
-const MODES = ['Espèces', 'Chèque', 'Virement', 'Traite', 'Carte'];
+const MODES = ['Espèces', 'Chèque', 'Virement', 'Traite', 'Carte', 'Autre'];
+const payDocs = p => allocsOf(p).map(a => App.S.docs[a.docId]?.number).filter(Boolean);
+// Factures ouvertes d'un tiers, la plus ancienne d'abord
+function openInvoices(type, partyId) {
+  const side = PT[type].side;
+  return Object.values(App.S.docs).filter(d => KINDS[d.kind].pay && KINDS[d.kind].side === side && partyOf(d) === partyId && isLive(d) && d.totals.ttc - d.paid > 0.0005)
+    .sort((a, b) => (a.date || '').localeCompare(b.date || '') || (a.validatedAt || '').localeCompare(b.validatedAt || '') || (a.number || '').localeCompare(b.number || ''));
+}
+// Retenue proposée par défaut : seuil atteint, fournisseur soumis, pas encore de retenue sur cette facture
+function autoRetenue(doc) {
+  const rets = App.S.settings.retenues || [], sup = App.S.suppliers[partyOf(doc)];
+  const already = Object.values(App.S.payments).some(p => allocsOf(p).some(a => a.docId === doc.id && num(a.retenue)));
+  return !already && sup?.retenueDefaut !== false ? rets.findIndex(r => r.min > 0 && doc.totals.ttc >= r.min) : -1;
+}
+const retAlloc = (doc, r, amount) => r ? { retenue: r3(doc.totals.ttc * num(r.rate) / 100), retenueRate: num(r.rate), retenueLabel: r.label, retenueBase: doc.totals.ttc, retenueCode: guessTejCode(r) } : { retenue: 0, retenueRate: 0, retenueLabel: '', retenueBase: 0, retenueCode: '' };
+async function nextReceiptNumber(date) {
+  const s = await ensureSeries(), base = `REC-${s}-${(date || today()).slice(0, 4)}-`;
+  let max = 0; for (const p of Object.values(App.S.payments)) if ((p.number || '').startsWith(base)) max = Math.max(max, parseInt(p.number.slice(base.length)) || 0);
+  return base + String(max + 1).padStart(4, '0');
+}
+async function savePayment(type, partyId, v, allocs) {
+  const retenue = r3(allocs.reduce((s, a) => s + num(a.retenue), 0));
+  const p = { id: uid(), number: await nextReceiptNumber(v.date), party: type, partyId, ...(type === 'client' ? { clientId: partyId } : {}), ...v, amount: r3(v.amount), retenue, allocs };
+  await emit('payment.add', p);
+  return App.S.payments[p.id];
+}
 function paymentsBlock(doc) {
-  const S = App.S, pays = Object.values(S.payments).filter(p => p.docId === doc.id);
-  const avoirs = Object.values(S.docs).filter(a => a.fromDoc === doc.id && KINDS[a.kind].retour && a.status !== 'draft');
-  const reste = r3(doc.totals.ttc - doc.paid);
+  const S = App.S, pays = Object.values(S.payments).filter(p => allocsOf(p).some(a => a.docId === doc.id));
+  const avoirs = Object.values(S.docs).filter(a => a.fromDoc === doc.id && KINDS[a.kind].retour && isLive(a));
+  const reste = r3(doc.totals.ttc - doc.paid), type = KINDS[doc.kind].side === 'achat' ? 'fournisseur' : 'client';
   return h('div', { class: 'card', style: 'margin-top:16px' },
     h('div', { class: 'hrow', style: 'margin:0 0 8px' }, h('b', {}, 'Règlements'), h('span', { class: 'sp' }), h('span', {}, 'Reste à payer : ', h('b', {}, fmt(reste))),
+      reste > 0.0005 && h('button', { class: 'btn sm', onclick: () => partyPaymentModal(type, partyOf(doc), doc.id), title: 'Régler plusieurs factures de ce tiers (Alt+R)' }, 'Plusieurs factures'),
       reste > 0.0005 && h('button', { class: 'btn pri sm', onclick: () => paymentModal(doc) }, '+ Règlement')),
     pays.length || avoirs.length ? h('table', { class: 't' }, h('tbody', {},
-      pays.map(p => h('tr', {}, h('td', {}, fdate(p.date)), h('td', {}, p.mode), h('td', {}, p.ref || ''),
-        h('td', {}, num(p.retenue) ? `Retenue ${p.retenueRate} % : ${fmt(p.retenue)}` : ''), h('td', { class: 'num' }, fmt(p.amount)),
-        h('td', { class: 'num' }, num(p.retenue) ? h('button', { class: 'btn sm', onclick: () => printRetenue(p) }, 'Certificat') : null, ' ',
-          h('button', { class: 'btn sm dan', onclick: async () => { if (confirm('Supprimer ce règlement ?')) { await emit('payment.delete', { id: p.id }); render(); } } }, '×')))),
+      pays.map(p => {
+        const a = allocsOf(p).find(x => x.docId === doc.id), multi = allocsOf(p).length > 1 || num(p.amount) > num(a.amount) + 0.0005;
+        const ent = retPayments().find(x => x.payId === p.id && x.docId === doc.id);
+        return h('tr', {}, h('td', {}, fdate(p.date)), h('td', {}, p.mode + (p.bank ? ' · ' + p.bank : '')), h('td', {}, p.ref || ''),
+          h('td', {}, num(a.retenue) ? `Retenue ${a.retenueRate} % : ${fmt(a.retenue)}` : '', multi ? h('span', { class: 'muted' }, ` (règlement de ${fmt(p.amount)} réparti)`) : ''),
+          h('td', { class: 'num' }, fmt(a.amount)),
+          h('td', { class: 'num' }, h('button', { class: 'btn sm', onclick: () => printReceipt(p) }, t('Reçu')), ' ',
+            ent ? h('button', { class: 'btn sm', onclick: () => printRetenue(ent) }, 'Certificat') : null, ' ',
+            h('button', { class: 'btn sm dan', onclick: () => deletePayment(p) }, '×')));
+      }),
       avoirs.map(a => h('tr', {}, h('td', {}, fdate(a.date)), h('td', {}, 'Avoir'), h('td', {}, h('a', { href: '#/doc/' + a.id }, a.number)), h('td', {}), h('td', { class: 'num' }, fmt(a.totals.ttc)), h('td', {}))))) : h('p', { class: 'muted' }, 'Aucun règlement.'));
 }
+async function deletePayment(p, after) {
+  const n = allocsOf(p).length;
+  if (!confirm(n > 1 ? `Ce règlement est réparti sur ${n} factures (${payDocs(p).join(', ')}). Le supprimer entièrement ?` : 'Supprimer ce règlement ?')) return;
+  await emit('payment.delete', { id: p.id, number: p.number || '' }); after && after(); render();
+}
+const payFields = (amountDef) => [
+  { k: 'amount', label: 'Montant payé', type: 'number', def: amountDef, autofocus: true }, { k: 'date', label: 'Date', type: 'date', def: today() },
+  { k: 'mode', label: 'Mode', type: 'select', options: MODES.map(m => [m, m]) }, { k: 'bank', label: 'Banque émettrice (chèque, traite)' },
+  { k: 'ref', label: 'N° chèque / référence' }, { k: 'echeance', label: 'Échéance (chèque, traite)', type: 'date' }, { k: 'notes', label: 'Note', w: 2 },
+];
+// Règlement d'une seule facture (depuis la facture)
 function paymentModal(doc) {
-  const S = App.S, side = KINDS[doc.kind].side, reste = r3(doc.totals.ttc - doc.paid);
-  const rets = S.settings.retenues || [];
-  const sup = side === 'achat' ? S.suppliers[partyOf(doc)] : null;
-  const already = Object.values(S.payments).some(p => p.docId === doc.id && num(p.retenue));
-  const auto = side === 'achat' && !already && sup?.retenueDefaut !== false ? rets.findIndex(r => r.min > 0 && doc.totals.ttc >= r.min) : -1;
-  const fields = [
-    { k: 'amount', label: 'Montant payé', type: 'number', def: reste, autofocus: true }, { k: 'date', label: 'Date', type: 'date', def: today() },
-    { k: 'mode', label: 'Mode', type: 'select', options: MODES.map(m => [m, m]) }, { k: 'ref', label: 'N° chèque / référence' }, { k: 'echeance', label: 'Échéance (chèque, traite)', type: 'date' },
-  ];
+  const S = App.S, side = KINDS[doc.kind].side, reste = r3(doc.totals.ttc - doc.paid), type = side === 'achat' ? 'fournisseur' : 'client';
+  const rets = S.settings.retenues || [], auto = side === 'achat' ? autoRetenue(doc) : -1;
+  const fields = payFields(reste);
   if (side === 'achat') fields.push({ k: 'ret', label: 'Retenue à la source', type: 'select', w: 2, def: auto >= 0 ? String(auto) : '', options: [['', 'Aucune'], ...rets.map((r, i) => [String(i), `${r.label} (${r.rate} %)`])] });
   const f = buildForm(fields, {});
   const info = h('p', { class: 'muted' });
   const upd = () => {
-    if (side !== 'achat') return;
-    const r = rets[f.inputs.ret.value];
-    const ret = r ? r3(doc.totals.ttc * num(r.rate) / 100) : 0;
+    const r = rets[f.inputs.ret.value], ret = r ? r3(doc.totals.ttc * num(r.rate) / 100) : 0;
     f.inputs.amount.value = fmt(Math.max(0, reste - ret)).replace(/\s/g, '');
     info.textContent = r ? `Retenue ${r.rate} % sur ${fmt(doc.totals.ttc)} TTC = ${fmt(ret)} · net à payer ${fmt(reste - ret)}` : '';
   };
@@ -1014,30 +1177,132 @@ function paymentModal(doc) {
     h('div', { style: 'display:flex;gap:8px;margin-top:14px' }, h('button', {
       class: 'btn pri', onclick: async () => {
         const v = f.values(); const r = side === 'achat' ? rets[v.ret] : null; delete v.ret;
-        const retenue = r ? r3(doc.totals.ttc * num(r.rate) / 100) : 0;
-        if (v.amount <= 0 && !retenue) return toast('Montant invalide');
-        const party = side === 'achat' ? 'fournisseur' : 'client';
-        await emit('payment.add', { id: uid(), docId: doc.id, party, partyId: partyOf(doc), ...(party === 'client' ? { clientId: partyOf(doc) } : {}), ...v, retenue, retenueRate: r ? num(r.rate) : 0, retenueLabel: r ? r.label : '', retenueBase: r ? doc.totals.ttc : 0, retenueCode: r ? guessTejCode(r) : '' });
-        m.close(); toast('Règlement enregistré'); render();
+        const ra = retAlloc(doc, r);
+        if (v.amount <= 0 && !ra.retenue) return toast('Montant invalide');
+        if (v.amount + ra.retenue > reste + 0.0005 && !confirm(`Le montant dépasse le reste à payer (${fmt(reste)}). L'excédent restera en avance sur le compte du tiers. Continuer ?`)) return;
+        const imput = r3(Math.min(v.amount, Math.max(0, reste - ra.retenue)));
+        m.close(); const p = await savePayment(type, partyOf(doc), v, [{ docId: doc.id, amount: imput, ...ra }]);
+        toast('Règlement enregistré · ' + p.number); render();
       }
     }, t('Enregistrer')), h('button', { class: 'btn', onclick: () => m.close() }, 'Annuler'))));
   setTimeout(() => $('.modal input')?.select(), 30);
 }
+// Règlement d'un tiers réparti sur plusieurs factures (la plus ancienne d'abord, modifiable par facture)
+function partyPaymentModal(type, partyId, presetDocId) {
+  const S = App.S, P = PT[type], rets = S.settings.retenues || [], parties = S[P.coll];
+  const partySel = h('select', { class: 'inp' }, h('option', { value: '' }, '—'),
+    Object.values(parties).filter(c => !c.archived || c.id === partyId).sort((a, b) => a.name.localeCompare(b.name)).map(c => h('option', { value: c.id, selected: c.id === partyId }, c.name)));
+  const f = buildForm(payFields(0), {});
+  const box = h('div'), sum = h('p', { class: 'muted', style: 'margin:8px 0 0' });
+  let rows = [], touched = false;
+  const needOf = r => r3(Math.max(0, r.reste - retAlloc(r.d, rets[r.ret]).retenue));
+  const defAmount = () => r3(rows.filter(r => !presetDocId || r.d.id === presetDocId).reduce((s, r) => s + needOf(r), 0));
+  const distribute = () => {
+    let left = num(f.inputs.amount.value);
+    for (const r of rows) { const a = r3(Math.min(needOf(r), Math.max(0, left))); r.alloc = a; left = r3(left - a); }
+  };
+  const summary = () => {
+    const amount = num(f.inputs.amount.value), alloc = rows.reduce((s, r) => s + r.alloc, 0);
+    const ret = rows.filter(r => r.alloc > 0).reduce((s, r) => s + retAlloc(r.d, rets[r.ret]).retenue, 0), due = rows.reduce((s, r) => s + r.reste, 0);
+    const extra = r3(amount - alloc);
+    sum.replaceChildren(`Total dû : ${fmt(due)} · imputé : ${fmt(alloc)}`, ret ? ` · retenues : ${fmt(ret)}` : '',
+      extra > 0.0005 ? h('b', { style: 'color:var(--warn)' }, ` · non imputé : ${fmt(extra)} (avance sur le compte)`) : '', extra < -0.0005 ? h('b', { style: 'color:var(--err)' }, ' · les montants imputés dépassent le montant payé') : '');
+  };
+  const draw = () => {
+    if (!rows.length) { box.replaceChildren(h('p', { class: 'muted' }, partySel.value ? 'Aucune facture ouverte pour ce tiers : le montant sera enregistré comme avance.' : 'Choisissez un tiers.')); summary(); return; }
+    box.replaceChildren(h('div', { style: 'overflow:auto' }, h('table', { class: 't' },
+      h('thead', {}, h('tr', {}, ['Facture', 'Date', t('Échéance'), 'Reste', ...(type === 'fournisseur' ? ['Retenue'] : []), 'Imputé'].map((x, i) => h('th', { class: i === 3 || x === 'Imputé' ? 'num' : '' }, x)))),
+      h('tbody', {}, rows.map(r => {
+        const inp = h('input', { class: 'num alloc', value: r.alloc ? fmt(r.alloc).replace(/\s/g, '') : '0', inputmode: 'decimal', style: 'max-width:120px' });
+        inp.addEventListener('change', () => { r.alloc = r3(Math.max(0, num(inp.value))); if (r.alloc > needOf(r) + 0.0005) { toast('Montant supérieur au reste de ' + r.d.number); r.alloc = needOf(r); inp.value = fmt(r.alloc).replace(/\s/g, ''); } touched = true; f.inputs.amount.value = fmt(rows.reduce((s, x) => s + x.alloc, 0)).replace(/\s/g, ''); summary(); });
+        const rs = type === 'fournisseur' ? h('select', {}, h('option', { value: '' }, 'Aucune'), rets.map((x, i) => h('option', { value: String(i), selected: String(i) === String(r.ret) }, `${x.rate} % · ${x.label}`))) : null;
+        rs && rs.addEventListener('change', () => { r.ret = rs.value; if (!touched) f.inputs.amount.value = fmt(defAmount()).replace(/\s/g, ''); distribute(); draw(); });
+        return h('tr', {}, h('td', {}, r.d.number), h('td', {}, fdate(r.d.date)), h('td', { style: dueDate(r.d) < today() ? 'color:var(--err)' : '' }, fdate(dueDate(r.d))),
+          h('td', { class: 'num' }, fmt(r.reste)), rs ? h('td', { style: 'max-width:180px' }, rs) : null, h('td', { class: 'num' }, inp));
+      }))))); summary();
+  };
+  const load = () => {
+    let list = partySel.value ? openInvoices(type, partySel.value) : [];
+    if (presetDocId) list = [...list.filter(d => d.id === presetDocId), ...list.filter(d => d.id !== presetDocId)];
+    rows = list.map(d => { const a = type === 'fournisseur' ? autoRetenue(d) : -1; return { d, reste: r3(d.totals.ttc - d.paid), ret: a >= 0 ? String(a) : '', alloc: 0 }; });
+    touched = false; f.inputs.amount.value = fmt(defAmount()).replace(/\s/g, ''); distribute(); draw();
+  };
+  partySel.addEventListener('change', () => { presetDocId = null; load(); });
+  f.inputs.amount.addEventListener('input', () => { touched = true; distribute(); draw(); });
+  const save = async () => {
+    const pid = partySel.value; if (!pid) return toast('Choisissez un ' + P.label.toLowerCase() + '.');
+    const v = f.values(), used = rows.filter(r => r.alloc > 0);
+    const allocs = used.map(r => ({ docId: r.d.id, amount: r3(r.alloc), ...retAlloc(r.d, rets[r.ret]) }));
+    const tot = allocs.reduce((s, a) => s + a.amount, 0);
+    if (v.amount <= 0 && !allocs.some(a => a.retenue)) return toast('Montant invalide');
+    if (tot > v.amount + 0.0005) return toast('Les montants imputés dépassent le montant payé.');
+    if (v.amount - tot > 0.0005 && !confirm(`${fmt(v.amount - tot)} ne sont imputés à aucune facture et resteront en avance sur le compte. Continuer ?`)) return;
+    m.close(); const p = await savePayment(type, pid, v, allocs);
+    toast('Règlement enregistré · ' + p.number); render(); paymentDetail(p);
+  };
+  const m = modal(h('div', {}, h('h3', { style: 'margin-top:0' }, t('Nouveau règlement') + ' · ' + t(P.label)),
+    h('div', { class: 'form' }, h('label', { class: 'w4' }, t(P.label), partySel)), h('div', { style: 'margin-top:10px' }, f.el),
+    h('h4', { style: 'margin:14px 0 6px' }, 'Factures ouvertes (la plus ancienne d\'abord)'), box, sum,
+    h('div', { style: 'display:flex;gap:8px;margin-top:14px' }, h('button', { class: 'btn pri', onclick: save }, t('Enregistrer')), h('button', { class: 'btn', onclick: () => m.close() }, 'Annuler'))));
+  m.querySelector('.modal').style.width = 'min(820px,96vw)';
+  load();
+  setTimeout(() => (partySel.value ? f.inputs.amount : partySel).focus(), 30);
+}
+function paymentDetail(p) {
+  const S = App.S, type = p.party || 'client', P = PT[type], party = S[P.coll][p.partyId || p.clientId] || {};
+  const ents = retPayments().filter(x => x.payId === p.id);
+  const allocs = allocsOf(p), extra = r3(num(p.amount) - allocs.reduce((s, a) => s + num(a.amount), 0));
+  const m = modal(h('div', {}, h('h3', { style: 'margin-top:0' }, 'Règlement ' + (p.number || '') + ' · ' + (party.name || '')),
+    h('p', {}, `${fdate(p.date)} · ${p.mode}${p.bank ? ' · ' + p.bank : ''}${p.ref ? ' · n° ' + p.ref : ''}${p.echeance ? ' · échéance ' + fdate(p.echeance) : ''}`),
+    h('table', { class: 't' }, h('thead', {}, h('tr', {}, h('th', {}, 'Facture'), h('th', { class: 'num' }, 'Imputé'), h('th', { class: 'num' }, 'Retenue'))),
+      h('tbody', {}, allocs.map(a => h('tr', {}, h('td', {}, h('a', { href: '#/doc/' + a.docId, onclick: () => m.close() }, S.docs[a.docId]?.number || '?')), h('td', { class: 'num' }, fmt(a.amount)), h('td', { class: 'num' }, num(a.retenue) ? fmt(a.retenue) : ''))),
+        extra > 0.0005 ? h('tr', {}, h('td', {}, 'Non imputé (avance)'), h('td', { class: 'num' }, fmt(extra)), h('td', {})) : null,
+        h('tr', {}, h('th', {}, 'Total payé'), h('th', { class: 'num' }, fmt(p.amount)), h('th', { class: 'num' }, num(p.retenue) ? fmt(p.retenue) : '')))),
+    p.notes ? h('p', { class: 'muted' }, p.notes) : null,
+    h('div', { style: 'display:flex;gap:8px;margin-top:14px;flex-wrap:wrap' },
+      h('button', { class: 'btn pri', onclick: () => printReceipt(p) }, 'Imprimer le ' + (type === 'client' ? 'reçu' : 'avis de règlement')),
+      ents.map(x => h('button', { class: 'btn', onclick: () => printRetenue(x) }, 'Certificat ' + (S.docs[x.docId]?.number || ''))),
+      h('button', { class: 'btn dan', onclick: () => deletePayment(p, () => m.close()) }, t('Supprimer')),
+      h('button', { class: 'btn', onclick: () => m.close() }, 'Fermer'))));
+}
+function paymentsTable(rows, type) {
+  const S = App.S, P = PT[type];
+  rows = [...rows].sort((a, b) => (b.date || '').localeCompare(a.date || '') || (b.createdAt || '').localeCompare(a.createdAt || ''));
+  return listView({
+    csvName: 'reglements-' + type, rows, onOpen: r => paymentDetail(r), cols: [
+      { label: 'N°', get: r => r.number || '' }, { label: t('Date'), get: r => fdate(r.date) }, { label: t(P.label), get: r => S[P.coll][r.partyId || r.clientId]?.name || '' },
+      { label: 'Factures', get: r => payDocs(r).join(', ') }, { label: 'Mode', get: r => r.mode }, { label: 'Banque', get: r => r.bank || '' }, { label: 'Référence', get: r => r.ref || '' },
+      { label: 'Échéance', get: r => fdate(r.echeance) },
+      ...(type === 'fournisseur' ? [{ label: 'Retenue', num: true, get: r => num(r.retenue) ? fmt(r.retenue) : '' }] : []),
+      { label: 'Montant', num: true, get: r => fmt(r.amount) }]
+  });
+}
 function viewPayments(party) {
-  const S = App.S, side = party === 'fournisseur' ? 'achat' : 'vente', P = PARTY[side];
-  const rows = Object.values(S.payments).filter(p => (p.party || 'client') === party).sort((a, b) => (b.date || '').localeCompare(a.date || ''));
+  const S = App.S, side = party === 'fournisseur' ? 'achat' : 'vente';
+  const rows = Object.values(S.payments).filter(p => (p.party || 'client') === party);
   const totRet = rows.reduce((s, p) => s + num(p.retenue), 0);
-  return h('div', {}, head(t(party === 'fournisseur' ? 'Règlements fournisseurs' : 'Règlements clients')),
-    h('p', { class: 'muted' }, 'Un règlement s\'ajoute depuis une facture validée (bouton « + Règlement »).',
+  App.onPay = () => partyPaymentModal(party);
+  return h('div', {}, head(t(party === 'fournisseur' ? 'Règlements fournisseurs' : 'Règlements clients'),
+    h('button', { class: 'btn pri', onclick: () => partyPaymentModal(party) }, '+ Règlement')),
+    h('p', { class: 'muted' }, 'Un règlement peut couvrir plusieurs factures du même tiers (imputées de la plus ancienne à la plus récente, modifiable). Raccourci : Alt+R.',
       side === 'achat' && totRet ? ` Total des retenues à la source : ${fmt(totRet)}.` : ''),
-    listView({
-      csvName: 'reglements-' + party, rows, onOpen: r => location.hash = '#/doc/' + r.docId, cols: [
-        { label: t('Date'), get: r => fdate(r.date) }, { label: t(P.label), get: r => S[P.coll][r.partyId || r.clientId]?.name || '' },
-        { label: 'Facture', get: r => S.docs[r.docId]?.number || '' }, { label: 'Mode', get: r => r.mode }, { label: 'Référence', get: r => r.ref || '' },
-        { label: 'Échéance', get: r => fdate(r.echeance) },
-        ...(side === 'achat' ? [{ label: 'Retenue', num: true, get: r => num(r.retenue) ? fmt(r.retenue) : '' }] : []),
-        { label: 'Montant', num: true, get: r => fmt(r.amount) }]
-    }));
+    paymentsTable(rows, party));
+}
+function printReceipt(p) {
+  const S = App.S, c = S.company || {}, type = p.party || 'client', P = PT[type], cl = S[P.coll][p.partyId || p.clientId] || {};
+  const allocs = allocsOf(p), extra = r3(num(p.amount) - allocs.reduce((s, a) => s + num(a.amount), 0)), title = type === 'client' ? 'REÇU DE PAIEMENT' : 'AVIS DE RÈGLEMENT';
+  printHtml(`<div class="doc-print">
+  <div class="hd"><div>${companyBlock(c)}</div><div style="text-align:right"><h2>${title}</h2><b>N° ${esc(p.number || '—')}</b><br>Date : ${fdate(p.date)}</div></div>
+  <div style="display:flex;justify-content:flex-end;margin-top:12px"><div class="cl"><small>${type === 'client' ? 'Reçu de' : 'Bénéficiaire'}</small><br><b>${esc(cl.name || '')}</b><br>${esc(cl.address || '')} ${esc(cl.city || '')}${cl.mf ? '<br>MF : ' + esc(cl.mf) : ''}</div></div>
+  <p style="margin-top:16px">${type === 'client' ? 'Nous reconnaissons avoir reçu' : 'Nous vous réglons'} la somme de <b>${fmt(p.amount)} DT</b> (${esc(amountWords(p.amount))}),
+  par ${esc((p.mode || '').toLowerCase())}${p.bank ? ', ' + esc(p.bank) : ''}${p.ref ? ', n° ' + esc(p.ref) : ''}${p.echeance ? ', échéance du ' + fdate(p.echeance) : ''}.</p>
+  <table><thead><tr><th>Facture</th><th>Date</th><th>Total TTC</th><th>Retenue à la source</th><th>Montant imputé</th></tr></thead><tbody>
+  ${allocs.map(a => { const d = S.docs[a.docId] || {}; return `<tr><td>${esc(d.number || '')}${d.refFournisseur ? ' (' + esc(d.refFournisseur) + ')' : ''}</td><td>${fdate(d.date)}</td><td class="num">${fmt(d.totals?.ttc)}</td><td class="num">${num(a.retenue) ? fmt(a.retenue) : ''}</td><td class="num">${fmt(a.amount)}</td></tr>`; }).join('')}
+  ${extra > 0.0005 ? `<tr><td colspan="4">Non imputé (avance sur compte)</td><td class="num">${fmt(extra)}</td></tr>` : ''}
+  <tr><th colspan="4">Total</th><th class="num">${fmt(p.amount)}</th></tr></tbody></table>
+  ${p.notes ? '<p>' + esc(p.notes) + '</p>' : ''}
+  <div class="sig"><div>Cachet et signature</div><div>${type === 'client' ? 'Signature du client' : 'Signature du bénéficiaire'}</div></div>
+  </div>`, (p.number || 'Reçu') + ' ' + (cl.name || ''));
 }
 
 /* ======================= Impression ======================= */
@@ -1059,14 +1324,15 @@ function printDoc(d) {
   printHtml(`<div class="doc-print">
   <div class="hd"><div>${companyBlock(c)}</div>
   <div style="text-align:right"><h2>${esc(K.label.toUpperCase())}</h2><b>N° ${esc(d.number || 'BROUILLON')}</b><br>Date : ${fdate(d.date)}
-  ${refs.length ? '<br>Réf. : ' + esc(refs.join(', ')) : ''}${d.refFournisseur ? '<br>Réf. fournisseur : ' + esc(d.refFournisseur) : ''}</div></div>
+  ${refs.length ? '<br>Réf. : ' + esc(refs.join(', ')) : ''}${d.refFournisseur ? '<br>Réf. fournisseur : ' + esc(d.refFournisseur) : ''}${d.refClient ? '<br>Votre réf. : ' + esc(d.refClient) : ''}${K.pay ? '<br>Échéance : ' + fdate(dueDate(d)) : ''}</div></div>
+  ${d.status === 'cancelled' ? `<div style="border:2px solid #c0392b;color:#c0392b;text-align:center;font-weight:700;font-size:16pt;margin:10px 0;padding:4px">ANNULÉ${d.cancelReason ? ' · ' + esc(d.cancelReason) : ''}</div>` : ''}
   <div style="display:flex;justify-content:flex-end;margin-top:12px"><div class="cl"><small>${pl.label}</small><br><b>${esc(cl.name || '')}</b><br>${esc(cl.address || '')} ${esc(cl.city || '')}<br>${cl.mf ? 'MF : ' + esc(cl.mf) : ''}${cl.phone ? '<br>Tél : ' + esc(cl.phone) : ''}</div></div>
   <table><thead><tr><th>Réf.</th><th>Désignation</th><th>Qté</th><th>P.U. HT</th><th>Rem. %</th><th>TVA %</th><th>Total HT</th></tr></thead><tbody>
   ${d.lines.map(l => `<tr><td>${esc(S.articles[l.articleId]?.ref || '')}</td><td>${esc(l.designation)}</td><td class="num">${r3(l.qty)}</td><td class="num">${fmt(l.pu)}</td><td class="num">${num(l.remise) || ''}</td><td class="num">${d.exonere ? 0 : l.tva}</td><td class="num">${fmt(lineHT(l))}</td></tr>`).join('')}
   </tbody></table>
   <div class="tt"><div class="words">Arrêté${d.kind === 'facture' || d.kind === 'factf' ? 'e la présente facture' : ' le présent document'} à la somme de :<br><b>${amountWords(T.ttc)}</b>
   <table style="width:100%;margin-top:10px"><thead><tr><th>Taux TVA</th><th>Base</th><th>Montant</th></tr></thead><tbody>${tvaRows}</tbody></table>
-  ${d.exonere ? '<p>Opération en exonération / suspension de TVA.</p>' : ''}${d.notes ? '<p>' + esc(d.notes).replace(/\n/g, '<br>') + '</p>' : ''}</div>
+  ${d.exonere ? '<p>Opération en exonération / suspension de TVA' + (K.side === 'vente' && cl.exoRef ? ' · attestation n° ' + esc(cl.exoRef) + (cl.exoFin ? ' valable jusqu\'au ' + fdate(cl.exoFin) : '') : '') + '.</p>' : ''}${d.notes ? '<p>' + esc(d.notes).replace(/\n/g, '<br>') + '</p>' : ''}</div>
   <table><tbody><tr><td>Total brut HT</td><td class="num">${fmt(T.brut)}</td></tr>${T.remise ? `<tr><td>Remise</td><td class="num">-${fmt(T.remise)}</td></tr>` : ''}
   <tr><td>Total HT net</td><td class="num">${fmt(T.htNet)}</td></tr>${T.fodec ? `<tr><td>FODEC</td><td class="num">${fmt(T.fodec)}</td></tr>` : ''}
   <tr><td>Total TVA</td><td class="num">${fmt(T.tvaTotal)}</td></tr>${T.timbre ? `<tr><td>Droit de timbre</td><td class="num">${fmt(T.timbre)}</td></tr>` : ''}
@@ -1095,7 +1361,10 @@ function printRetenue(p) {
 
 /* ======================= Déclaration TEJ (certificats de retenue, XML) ======================= */
 const retCode = p => p.retenueCode || guessTejCode({ rate: p.retenueRate, label: p.retenueLabel });
-const retPayments = () => Object.values(App.S.payments).filter(p => (p.party || 'client') === 'fournisseur' && num(p.retenue))
+// Une retenue par facture imputée : un enregistrement (et un certificat) par imputation avec retenue.
+// Les règlements v0.3 (une seule facture) gardent leur identifiant, donc le même numéro de certificat.
+const retPayments = () => Object.values(App.S.payments).filter(p => (p.party || 'client') === 'fournisseur')
+  .flatMap(p => allocsOf(p).map((a, i) => ({ ...a, id: p.allocs ? p.id + '#' + i : p.id, payId: p.id, date: p.date, createdAt: p.createdAt, partyId: p.partyId, number: p.number })).filter(a => num(a.retenue)))
   .sort((a, b) => (a.date || '').localeCompare(b.date || '') || (a.createdAt || '').localeCompare(b.createdAt || '') || a.id.localeCompare(b.id));
 function certRef(p) {
   const y = (p.date || '').slice(0, 4), list = retPayments().filter(x => (x.date || '').slice(0, 4) === y);
@@ -1227,7 +1496,29 @@ function viewSettings() {
     { k: 'blockNegativeStock', label: 'Bloquer les ventes en stock négatif', type: 'checkbox' },
     { k: 'notes', label: 'Notes par défaut sur les documents', type: 'textarea', w: 4 }, { k: 'footer', label: 'Pied de page des documents', w: 4 }],
     { ...st, tvaRates: st.tvaRates.join(', ') });
-  const pref = buildForm(Object.entries(KINDS).map(([k, K]) => ({ k, label: K.label, def: (st.prefixes || {})[k] || K.prefix })), {});
+  // numérotation par type de document
+  const numb = Object.fromEntries(Object.keys(KINDS).map(k => [k, { prefix: (st.prefixes || {})[k] || KINDS[k].prefix, ...numCfg(k) }]));
+  const numBody = h('tbody');
+  const preview = k => { const c = numb[k], ser = mySeries() || freeSeries(), y = today();
+    const old = App.S.settings; App.S.settings = { ...old, prefixes: { ...old.prefixes, [k]: c.prefix }, numbering: { ...old.numbering, [k]: c } };
+    try { return nextNumber(k, y, ser); } finally { App.S.settings = old; } };
+  const drawNum = () => numBody.replaceChildren(...Object.entries(KINDS).map(([k, K]) => {
+    const c = numb[k], pv = h('td', { class: 'muted', style: 'white-space:nowrap' });
+    const upd = () => { pv.textContent = c.format.includes('{N}') ? preview(k) : '⚠ {N} manquant'; pv.style.color = c.format.includes('{N}') && c.format.includes('{S}') ? '' : 'var(--warn)'; };
+    const cell = (key, w, isNum) => { const el = h('input', { class: 'inp' + (isNum ? ' num' : ''), value: c[key], style: `min-width:${w}px` + (isNum ? ';max-width:80px' : '') }); el.addEventListener('input', () => { c[key] = isNum ? num(el.value) : el.value.trim(); App.dirty = true; upd(); }); return h('td', {}, el); };
+    const rs = h('select', { class: 'inp', style: 'min-width:130px' }, [['year', 'Chaque année'], ['month', 'Chaque mois'], ['never', 'Jamais']].map(([v, l]) => h('option', { value: v, selected: c.reset === v }, l)));
+    rs.addEventListener('change', () => { c.reset = rs.value; App.dirty = true; upd(); });
+    upd();
+    return h('tr', {}, h('td', {}, K.label), cell('prefix', 60), cell('format', 170), cell('digits', 40, true), h('td', {}, rs), cell('start', 60, true), pv);
+  }));
+  drawNum();
+  const serInp = h('input', { class: 'inp', value: mySeries(), placeholder: freeSeries(), style: 'max-width:90px' });
+  const saveSeries = async () => {
+    const v = serInp.value.trim().toUpperCase();
+    if (!/^[A-Z0-9]{1,3}$/.test(v)) return toast('Série : 1 à 3 lettres ou chiffres.');
+    const owner = App.S.seriesOwner[v]; if (owner && owner !== DEVICE) return toast('Cette série est déjà utilisée par le poste ' + (App.S.devices[owner]?.name || owner) + '.');
+    await emit('device.series', { device: DEVICE, series: v, name: DEVICE_NAME() }); toast('Série ' + v + ' attribuée à ce poste'); render();
+  };
   // retenues à la source
   let rets = structuredClone(st.retenues || DEFAULT_RETENUES);
   const retBody = h('tbody');
@@ -1245,7 +1536,8 @@ function viewSettings() {
     const rates = v.tvaRates.split(/[,; ]+/).filter(Boolean).map(num).filter((x, i, a) => a.indexOf(x) === i);
     await emit('settings.set', {
       tvaRates: rates.length ? rates : [19, 13, 7, 0], timbre: v.timbre, fodecRate: v.fodecRate, fodecDefault: v.fodecDefault, blockNegativeStock: v.blockNegativeStock,
-      notes: v.notes, footer: v.footer, prefixes: Object.fromEntries(Object.entries(pref.values()).map(([k, x]) => [k, x || KINDS[k].prefix])),
+      notes: v.notes, footer: v.footer, prefixes: Object.fromEntries(Object.entries(numb).map(([k, c]) => [k, c.prefix || KINDS[k].prefix])),
+      numbering: Object.fromEntries(Object.entries(numb).map(([k, c]) => [k, { format: c.format.includes('{N}') ? c.format : DEFAULT_NUMBERING.format, digits: Math.min(9, Math.max(1, Math.round(num(c.digits)) || 4)), reset: c.reset, start: Math.max(1, Math.round(num(c.start)) || 1) }])),
       retenues: rets.filter(r => r.label),
     });
     App.dirty = false; toast('Paramètres enregistrés'); render();
@@ -1283,7 +1575,11 @@ function viewSettings() {
     h('h3', {}, 'Société'), h('div', { class: 'card' }, comp.el),
     h('h3', {}, 'Taxes et documents'), h('div', { class: 'card' }, tax.el,
       h('p', { class: 'muted' }, 'Droit de timbre : 1,000 DT en général. Vérifiez les taux avec votre comptable à chaque loi de finances.')),
-    h('h3', {}, 'Numérotation (préfixes)'), h('div', { class: 'card' }, pref.el, h('p', { class: 'muted' }, 'Format : PRÉFIXE-ANNÉE-0001, une série par type de document et par année.')),
+    h('h3', {}, t('Numérotation')), h('div', { class: 'card' },
+      h('div', { style: 'overflow:auto' }, h('table', { class: 't' }, h('thead', {}, h('tr', {}, ['Document', 'Préfixe', 'Format', 'Chiffres', 'Remise à zéro', 'N° de départ', 'Prochain numéro (ce poste)'].map(x => h('th', {}, x)))), numBody)),
+      h('p', { class: 'muted' }, 'Jetons : {P} préfixe · {S} série du poste · {AAAA} année · {AA} année sur 2 chiffres · {MM} mois · {N} compteur. ',
+        'Avec {S}, chaque poste a son propre compteur : deux postes ne peuvent pas produire le même numéro. Sans {S} (en orange), deux postes qui valident en même temps peuvent obtenir le même numéro. ',
+        'N° de départ : pour continuer la numérotation d\'un autre logiciel. Les documents déjà validés gardent leur numéro.')),
     h('h3', {}, 'Retenues à la source proposées au règlement fournisseur'), h('div', { class: 'card' },
       h('table', { class: 't' }, h('thead', {}, h('tr', {}, h('th', {}, 'Libellé'), h('th', { class: 'num' }, 'Taux %'), h('th', { class: 'num' }, 'À partir de (TTC)'), h('th', {}, 'Code TEJ'), h('th', {}))), retBody),
       h('button', { class: 'btn sm', style: 'margin-top:8px', onclick: () => { rets.push({ label: '', rate: 0, min: 0, code: '' }); drawRets(); } }, '+ Retenue')),
@@ -1294,6 +1590,9 @@ function viewSettings() {
     h('h3', {}, 'Données, postes et sauvegarde'), h('div', { class: 'card' },
       h('p', {}, 'Emplacement : ', h('b', {}, App.store.label)),
       h('p', {}, 'Ce poste : ', devName, ' ', h('span', { class: 'muted' }, '(' + DEVICE + ')')),
+      h('p', {}, t('Série du poste') + ' : ', serInp, ' ', isAdmin && h('button', { class: 'btn sm', onclick: saveSeries }, 'Attribuer'), ' ',
+        h('span', { class: 'muted' }, mySeries() ? '' : '(attribuée automatiquement à la première validation)')),
+      Object.keys(App.S.devices).length ? h('p', { class: 'muted' }, 'Séries : ' + Object.entries(App.S.devices).map(([d, x]) => `${x.series} = ${d === DEVICE ? 'ce poste' : (x.name || d)}${x.conflict ? ' (en conflit, sera réattribuée)' : ''}`).join(' · ')) : null,
       h('p', { class: 'muted' }, App.store.kind === 'folder'
         ? 'Pour travailler à plusieurs postes, ouvrez exactement le même dossier (par exemple synchronisé par Google Drive pour ordinateur) sur chaque poste.'
         : 'Les données sont dans ce navigateur uniquement. Faites des sauvegardes régulières, ou passez à un dossier.'),
@@ -1309,6 +1608,7 @@ const EV_LABEL = {
   'supplier.upsert': 'Fournisseur', 'supplier.delete': 'Fournisseur supprimé',
   'article.upsert': 'Article', 'article.delete': 'Article supprimé', 'doc.save': 'Document enregistré', 'doc.validate': 'Document validé',
   'doc.convert': 'Document transformé', 'doc.delete': 'Brouillon supprimé', 'payment.add': 'Règlement', 'payment.delete': 'Règlement supprimé', 'tej.export': 'Export TEJ',
+  'doc.cancel': 'Document annulé', 'device.series': 'Série de numérotation du poste',
 };
 function viewAudit() {
   const S = App.S, rows = [...App.events].reverse();
@@ -1319,7 +1619,8 @@ function viewAudit() {
     if (e.type.startsWith('article')) return S.articles[p.id]?.designation || p.designation || '';
     if (e.type.startsWith('doc')) { const d = S.docs[p.id]; return p.number || d?.number || (d ? KINDS[d.kind].label + ' brouillon' : (KINDS[p.kind]?.label || '')); }
     if (e.type.startsWith('user')) return S.users[p.id]?.name || '';
-    if (e.type.startsWith('payment')) return p.amount ? fmt(p.amount) : '';
+    if (e.type.startsWith('payment')) return [p.number, p.amount ? fmt(p.amount) : ''].filter(Boolean).join(' · ');
+    if (e.type === 'device.series') return `${p.name || p.device} → série ${p.series}`;
     return '';
   };
   return h('div', {}, head(t("Journal d'audit")),
@@ -1328,7 +1629,7 @@ function viewAudit() {
       csvName: 'journal-audit', rows, cols: [
         { label: 'Date et heure', get: e => fdt(e.t) }, { label: 'Utilisateur', get: e => S.users[e.u]?.name || '—' }, { label: 'Poste', get: e => e.d },
         { label: 'Action', get: e => EV_LABEL[e.type] || e.type }, { label: 'Élément', get: label },
-        { label: 'Champs', get: e => Object.keys(e.p || {}).filter(k => !['id', 'salt', 'pinHash', 'lines', 'totals'].includes(k)).slice(0, 8).join(', ') }]
+        { label: 'Champs', get: e => e.type === 'doc.cancel' ? 'Motif : ' + (e.p?.reason || '') : Object.keys(e.p || {}).filter(k => !['id', 'salt', 'pinHash', 'lines', 'totals', 'allocs'].includes(k)).slice(0, 8).join(', ') }]
     }));
 }
 
@@ -1377,6 +1678,7 @@ document.addEventListener('keydown', e => {
   if (ctrl && k === 'Enter') { e.preventDefault(); if (App.onValidate) App.onValidate(); return; }
   if (ctrl && k.toLowerCase() === 'p' && App.onPrint) { e.preventDefault(); App.onPrint(); return; }
   if ($('.modal-bg')) return;
+  if (e.altKey && !ctrl && e.code === 'KeyR' && App.onPay) { e.preventDefault(); App.onPay(); return; }
   const go = href => { e.preventDefault(); location.hash = href; };
   if (k === 'F1') { e.preventDefault(); helpModal(); }
   else if (k === 'F2') go('#/doc/new/facture');
